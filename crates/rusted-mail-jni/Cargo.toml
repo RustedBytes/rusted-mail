@@ -3,6 +3,7 @@ name = "rusted-mail-jni"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 description = "JNI bindings for the rusted-mail protocol and storage engine"
 repository.workspace = true
 homepage.workspace = true

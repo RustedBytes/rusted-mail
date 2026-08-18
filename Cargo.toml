@@ -12,6 +12,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+authors = ["Yehor Smoliakov"]
 repository = "https://github.com/RustedBytes/rusted-mail"
 homepage = "https://github.com/RustedBytes/rusted-mail"
 license = "MIT"

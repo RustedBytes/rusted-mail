@@ -3,6 +3,7 @@ name = "rusted-mail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 description = "Protocol and storage engine for IMAP, SMTP, and JMAP mail clients"
 repository.workspace = true
 homepage.workspace = true

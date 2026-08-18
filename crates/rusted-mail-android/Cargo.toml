@@ -3,6 +3,7 @@ name = "rusted-mail-android"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 description = "Android native library packaging for rusted-mail JNI bindings"
 repository.workspace = true
 homepage.workspace = true

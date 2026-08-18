@@ -4,9 +4,9 @@
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-93450a.svg?logo=rust)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A typed, asynchronous mail engine for Rust, Python, and Android. Rusted Mail combines
-IMAP, SMTP, JMAP, provider discovery, local storage, and offline operations
-behind native Rust and Kotlin APIs.
+A typed, asynchronous mail engine for Rust, Python, and Android. Rusted Mail
+combines IMAP, SMTP, JMAP, provider discovery, local storage, and offline
+operations behind native Rust and Kotlin APIs.
 
 The engine is independent of JNI. Rust applications can use `rusted-mail`
 directly, while Android applications use the coroutine-based Kotlin API backed
@@ -38,7 +38,9 @@ by the same engine.
 | [`rusted-mail-jni`](crates/rusted-mail-jni) | JNI exports and asynchronous callback bridge | Native integration layers |
 | [`rusted-mail-android`](crates/rusted-mail-android) | Android `cdylib` producing `libmail_jni.so` | Android packaging |
 | [`rusted-mail-python`](crates/rusted-mail-python) | Async Python extension and typed facade | Python 3.10+ applications |
-| [`android`](android) | Kotlin API and Android library module | Android applications |
+| [`android`](android) | Kotlin coroutine API and core AAR | Android applications |
+| [`android/turso-store`](android/turso-store) | Encrypted account/credential store and Turso sync helpers | Android applications using `MailManager` |
+| [`android/turso-cloud`](android/turso-cloud) | Turso Cloud administrative API client | Android applications managing Turso resources |
 
 The separation keeps the core crate publishable on crates.io without a JNI or
 Android dependency. Patched IMAP and JMAP code is internalized in
@@ -100,18 +102,25 @@ The `rusted-mail` Python distribution provides native `asyncio` bindings and a
 fully typed standard-library facade:
 
 ```python
+import asyncio
+
 from rusted_mail import AccountConfig, MailEngine, PasswordCredentials, ServerConfig
 
-account = AccountConfig(
-    email="alice@example.com",
-    credentials=PasswordCredentials("application-password"),
-    imap=ServerConfig("imap.example.com", 993),
-)
 
-engine = MailEngine()
-async with await engine.connect_imap(account) as mail:
-    for message in await mail.fetch():
-        print(message.subject)
+async def main() -> None:
+    account = AccountConfig(
+        email="alice@example.com",
+        credentials=PasswordCredentials("application-password"),
+        imap=ServerConfig("imap.example.com", 993),
+    )
+
+    engine = MailEngine()
+    async with await engine.connect_imap(account) as mail:
+        for message in await mail.fetch():
+            print(message.subject)
+
+
+asyncio.run(main())
 ```
 
 See the [Python package guide](crates/rusted-mail-python/README.md) for source
@@ -120,8 +129,9 @@ commands.
 
 ## Android quick start
 
-Rusted Mail's Android API uses Kotlin coroutines. Initialize the runtime once,
-then open and own a client for each account session:
+Rusted Mail's Android API supports API 23 and newer and uses Kotlin coroutines.
+The core module loads `libmail_jni.so` automatically. Initialize the runtime
+once, then open and own a client for each account session:
 
 ```kotlin
 MailClient.init(RuntimeConfig(logLevel = "info"))
@@ -174,18 +184,20 @@ documented in [docs/API.md](docs/API.md).
 | JMAP | session discovery, mailboxes, email queries, import, keyword updates, mailbox assignment, and destroy operations |
 | Attachments | metadata, fetching, and chunked streaming with configurable size limits |
 | Discovery | built-in provider presets, Thunderbird autoconfig, ISPDB, DNS SRV, and conventional-host probing |
-| Local data | JSON-backed cache, local search, offline operation queue, and replay |
-| Integration | OAuth token hooks, structured logging, typed errors, and Kotlin coroutine adapters |
+| Local data | JSON-backed cache, encrypted local Turso storage, local search, offline operation queue, and replay |
+| Account management | Kotlin `MailManager`, unified IMAP/JMAP models, observable state, and encrypted account/credential storage |
+| Integration | OAuth token hooks, structured logging, stable error codes, Python `asyncio`, and Kotlin coroutine adapters |
+| Message security | feature-gated OpenPGP and S/MIME signing, encryption, decryption, verification, and trust policy |
 
 ## Cargo features
 
 No optional feature is enabled by default.
 
-| Feature | Effect |
-| --- | --- |
-| `turso-native-sync` | Enables Turso native synchronization |
-| `crypto-openpgp` | Enables preview OpenPGP message processing |
-| `crypto-smime` | Enables preview S/MIME message processing |
+| Feature | Effect | Notes |
+| --- | --- | --- |
+| `turso-native-sync` | Enables Turso Cloud synchronization | Pulls Turso's native-TLS sync transport; the default build remains rustls-only |
+| `crypto-openpgp` | Enables OpenPGP message processing | Preview; forwarded by JNI, Android, and Python packages |
+| `crypto-smime` | Enables S/MIME message processing | Preview; forwarded by JNI, Android, and Python packages |
 
 `maik-integration` exists only for the optional SMTP integration test suite; it
 is not an application feature.
@@ -193,26 +205,40 @@ is not an application feature.
 ## Build from source
 
 Host development requires Rust 1.95 or newer. Android builds additionally
-require Java 21, Android SDK 36, an Android NDK, and
+require Java 21, Android SDK 36, Android NDK 28.2.13676358, and
 [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk).
 
-Run the Rust quality gates:
+Run the Rust host checks:
 
 ```bash
 cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
+```
+
+With the Android prerequisites installed, run the Kotlin/JVM checks:
+
+```bash
+./gradlew :android:testDebugUnitTest :android-turso-store:testDebugUnitTest :android-turso-cloud:testDebugUnitTest checkNoRawNativeClientAccess --no-daemon
+```
+
+Release-oriented Rust checks:
+
+```bash
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 cargo package --locked --allow-dirty -p rusted-mail
 ```
 
-Build native libraries and the Android AAR:
+Build the Android AAR:
 
 ```bash
 cargo install cargo-ndk
-./scripts/build-android.sh
 ./gradlew :android:assembleRelease
 ```
+
+The AAR task invokes `scripts/build-android.sh` through the
+`buildAndroidNativeLibs` dependency. Run the script directly only when native
+libraries are needed without assembling the AAR.
 
 The native build produces `libmail_jni.so` for `arm64-v8a`, `armeabi-v7a`,
 and `x86_64`. The library name intentionally remains `mail_jni` for
@@ -231,6 +257,8 @@ Python application
 
 Android application
   └─ Kotlin coroutine API (`android`)
+       ├─ optional encrypted store (`android-turso-store`)
+       ├─ optional Turso administration (`android-turso-cloud`)
        └─ libmail_jni.so (`rusted-mail-android`)
             └─ JNI bridge (`rusted-mail-jni`)
                  └─ protocol and storage engine (`rusted-mail`)
@@ -241,9 +269,18 @@ Android application
 - Credentials are redacted from Rust debug output and should never be written
   to application logs.
 - TLS or STARTTLS is required by the typed server configuration.
-- Network policy and request limits are configurable through the runtime API.
+- Private, local, link-local, and otherwise restricted network targets are
+  rejected by default. Use exact runtime allowlist entries for intentional
+  enterprise endpoints instead of globally permitting private targets.
+- Request, response, message, attachment, and chunk limits are configurable
+  through the runtime API; apply tighter app-side limits to untrusted UI, IPC,
+  plugin, import, and WebView inputs.
 - The JSON local store is plaintext. Applications storing sensitive mail
-  should use encrypted device storage or the encrypted Turso-backed option.
+  should use the encrypted Turso-backed option and keep database paths under
+  app-private storage. Existing JSON data is not migrated automatically.
+- Outbound attachment paths should be disabled when unnecessary or constrained
+  to an app-private `attachmentRoot` before accepting requests from untrusted
+  callers.
 - CI runs RustSec auditing and dependency review. The documented temporary
   advisory exception is recorded in [`audit.toml`](audit.toml).
 - OpenPGP and S/MIME support is feature-gated and considered preview quality.
@@ -255,8 +292,8 @@ crates/rusted-mail/          Rust engine and public API
 crates/rusted-mail-jni/      JNI bindings
 crates/rusted-mail-android/  Android shared-library target
 android/                     Kotlin API and AAR module
-android/turso-store/         Android local-store integration
-android/turso-cloud/         Android cloud-sync integration
+android/turso-store/         Encrypted Android store and sync integration
+android/turso-cloud/         Turso Cloud administrative client
 docs/                        Kotlin API reference
 scripts/                     Native build helpers
 ```
