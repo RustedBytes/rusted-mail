@@ -2,23 +2,19 @@
 
 [← Kotlin API guide](../API.md)
 
-This guide documents the Android/Kotlin API exposed by `mail-jni`.
+This walkthrough configures an Android application with the encrypted local
+store and the higher-level `MailManager`. The minimum supported Android API is
+23.
 
-The library is split into three Android artifacts/modules:
-
-- `:android`: core Kotlin API, JNI bindings, IMAP/SMTP/JMAP clients, manager contracts, and local/offline APIs.
-- `:android-turso-store`: optional encrypted Turso-backed account and credential store for `MailManager`.
-- `:android-turso-cloud`: optional Turso Cloud management API client backed by the native Rust HTTP client.
-
-Native code is loaded with:
+The core module loads its native library automatically on first use. The
+equivalent explicit call is:
 
 ```kotlin
 System.loadLibrary("mail_jni")
 ```
 
-The AAR must include native libraries for the ABIs your app supports.
-
-This guide gets an Android application from dependency setup to an encrypted, manager-backed account.
+Applications normally do not need to make that call themselves. The AAR must
+include native libraries for the ABIs your app supports.
 
 ## Setup
 
@@ -27,10 +23,13 @@ For local project usage:
 ```kotlin
 dependencies {
     implementation(project(":android"))
-    implementation(project(":android-turso-store")) // optional
-    implementation(project(":android-turso-cloud")) // optional
+    implementation(project(":android-turso-store")) // used below
+    implementation(project(":android-turso-cloud")) // only for Cloud management
 }
 ```
+
+The modules expose packages under `dev.mailjni`, `dev.mailjni.manager`,
+`dev.mailjni.turso`, and `dev.mailjni.turso.cloud`.
 
 Initialize the native runtime once before opening sessions or using the native store:
 
@@ -38,7 +37,13 @@ Initialize the native runtime once before opening sessions or using the native s
 MailClient.init(RuntimeConfig(logLevel = "debug"))
 ```
 
-All native operations are suspend functions. Cancellation propagates to the native operation where supported.
+Call initialization from a coroutine and do it before direct client or store
+operations. `MailManager.initialize()` performs the same initialization with
+the manager's `runtimeConfig`; do not initialize competing managers with
+different runtime configurations.
+
+All native operations are suspending. Coroutine cancellation requests native
+operation cancellation where supported.
 
 ## Minimal Encrypted Manager Example
 
@@ -75,6 +80,12 @@ accountStore.upsertAccount(
 )
 
 val account = manager.account("personal")
-account.connect()
+check(account.connect() is AccountConnectionState.Connected)
 account.syncMailbox("INBOX")
 ```
+
+The app owns `appStateStore`; it must implement `MailStateStore` for observable
+mailbox/message state and sync checkpoints. `EncryptedMailAccountStore` owns
+account profiles and credentials, while the manager owns active protocol
+sessions. Call `account.close()` or `manager.closeAll()` when those sessions are
+no longer needed.

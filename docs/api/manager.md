@@ -19,6 +19,10 @@ val manager = MailManager(
 manager.initialize()
 ```
 
+Initialization is idempotent for one manager and installs its process-wide
+`RuntimeConfig`. If direct `MailClient` or store calls happen first, initialize
+the runtime explicitly with the same configuration.
+
 Raw native clients are hidden by default. If trusted integration code needs
 direct `MailClient` or `JmapClient` access, pass `exposeNativeClients = true`
 when constructing `MailManager`; those direct clients bypass manager-level
@@ -47,8 +51,9 @@ val mailboxes = account.refreshMailboxes()
 account.syncMailbox("INBOX", SyncMode.Incremental)
 
 val results = account.search(UnifiedSearchRequest(mailboxId = "INBOX", query = "report"))
+val messageId = results.first().id
 val body = account.getMessage(
-    results.first().id,
+    messageId,
     cryptoVerification = CryptoVerificationOptions(
         materials = listOf(senderPublicKeyOrCertificate)
     ),
@@ -62,6 +67,10 @@ account.flag(listOf(results.first().id), UnifiedFlag.FLAGGED, enabled = true)
 account.move(listOf(results.first().id), targetMailboxId = "Archive")
 account.delete(listOf(results.first().id), expunge = false)
 ```
+
+Every `UnifiedMessageId` contains its owning account and protocol. Manager
+operations validate that ownership before dispatch, so retain the identifier
+returned by search/sync instead of rebuilding it from display data.
 
 Send through manager:
 
@@ -91,3 +100,7 @@ Close:
 account.close()
 manager.closeAll()
 ```
+
+`account.close()` closes only that account's active adapter. `closeAll()` closes
+all active sessions but does not delete stored accounts, credentials, cached
+messages, or queued operations.

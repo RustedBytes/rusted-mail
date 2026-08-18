@@ -31,6 +31,9 @@ data class RuntimeConfig(
 
 The flat fields are kept for compatibility. New apps should prefer the nested
 blocks because they group related behavior and can override the flat defaults.
+When both forms specify the same setting, the nested block is authoritative.
+Build one configuration at application startup and reuse it for direct clients,
+stores, and `MailManager`.
 
 `network.dnsServers` or the legacy `dnsServers` optionally overrides DNS
 resolution for reqwest-backed HTTP calls (provider autoconfig, WKD/revocation
@@ -43,6 +46,22 @@ and event-source HTTP clients use the same runtime filtering resolver through
 the vendored `jmap-client` transport patch.
 Values must be DNS server IP literals with optional ports, such as `"1.1.1.1"`
 or `"[2606:4700:4700::1111]:5353"`.
+
+Example with bounded requests and an exact enterprise host allowlist:
+
+```kotlin
+val config = RuntimeConfig(
+    network = NetworkConfig(
+        privateNetworkAllowlist = listOf("mail.internal.example"),
+        allowedPorts = listOf(993, 587)
+    ),
+    limits = LimitsConfig(
+        maxRequestBytes = 16L * 1024 * 1024,
+        maxResponseBytes = 16L * 1024 * 1024,
+        maxMessageBytes = 10L * 1024 * 1024
+    )
+)
+```
 
 Runtime blocks:
 
@@ -174,3 +193,5 @@ MailClient.init(
 ```
 
 The app owns key generation and Android Keystore storage. `hexKey` must be a 64-character ASCII hex key.
+Do not derive this key from an account password or persist it beside the
+database. Losing the key makes the encrypted local database unreadable.

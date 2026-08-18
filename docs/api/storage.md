@@ -20,6 +20,10 @@ val runtimeConfig = RuntimeConfig(logLevel = "info").withTursoStore(storeConfig)
 MailClient.init(runtimeConfig)
 ```
 
+Initialize the runtime before constructing workflows that call store methods.
+Use an app-private/no-backup path and keep the 32-byte key (64 hex characters)
+in Android Keystore-backed application storage, not beside the database.
+
 Store modes:
 
 ```kotlin
@@ -59,7 +63,9 @@ val cloudConfig = EncryptedMailStoreConfig(
 )
 ```
 
-Credentials may sync to Turso Cloud only when `remoteEncryptionKeyBase64` is configured. Cloud sync is explicit; there is no automatic background sync.
+The typed cloud configuration requires `remoteEncryptionKeyBase64`, because
+account credentials may be part of synchronized data. Cloud sync is explicit;
+there is no automatic background sync.
 
 The default native build is rustls-only. Turso's Rust `sync` feature currently pulls a native-tls transport, so `CloudSync` and `CloudRemote` require building the Rust crate with `--features turso-native-sync`. Keep the default build for Android rustls-only artifacts.
 
@@ -144,6 +150,10 @@ accountStore.observeAccounts().collect { accounts ->
 }
 ```
 
+Call `refresh()` after runtime initialization to populate the observable flow
+from native storage. Writes update the store and the flow; callers should still
+surface write failures instead of assuming an in-memory update was persisted.
+
 `EncryptedMailAccountStore.refreshOAuthToken()` returns `null`. Apps that need OAuth refresh policy should refresh tokens themselves and call `updateCredential`.
 
 ## Local Cache and Offline Queue
@@ -207,6 +217,10 @@ val pending = MailClient.offlineOperations(
 
 val replay = client.replayOfflineQueue(accountId = "personal", maxOperations = 50)
 ```
+
+Replay is not an exactly-once delivery guarantee. Persist and inspect operation
+status, retain server conflict information, and design UI actions so a retry is
+safe. A replay requires a connected client for the same account.
 
 Convenience helpers:
 

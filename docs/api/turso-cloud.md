@@ -2,7 +2,9 @@
 
 [← Kotlin API guide](../API.md)
 
-Use the optional Android client for Turso Cloud organization and database management.
+Use the optional Android client for Turso Cloud organization and database
+management. This is an administrative API, separate from the Turso-backed mail
+store and its `syncPush`/`syncPull` operations.
 
 ## Turso Cloud Management Client
 
@@ -30,4 +32,12 @@ val database = turso.databases.create(
 val token = turso.databases.createToken(database.name)
 ```
 
-`TursoCloudApiConfig` accepts either `org` or `orgId`. API tokens and remote encryption keys remain app-owned secrets; store them with Android Keystore or your app's existing secret-management path.
+Database and group token creation returns secret JWT material. Move it to its
+intended secure destination immediately, never log it, and do not retain it in
+UI state or saved instance state.
+
+`TursoCloudApiConfig` accepts either `org` or `orgId`. Prefer a trusted backend
+for organization/database administration in production: embedding a
+management token in an APK gives the device its privileges. If an app must call
+this API directly, issue narrowly scoped, short-lived credentials and protect
+them with Android Keystore or the app's existing secret-management path.

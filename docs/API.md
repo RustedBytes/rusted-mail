@@ -1,12 +1,17 @@
 # Kotlin API Guide
 
-This guide documents the Android/Kotlin API exposed by `mail-jni`.
+This guide documents the coroutine-based Android/Kotlin API exposed by
+`mail-jni`. It covers the checked-in source API; the project is pre-1.0, so pin
+the library version and review release notes when upgrading.
 
-The library is split into three Android artifacts/modules:
+The library is split into three Android modules:
 
 - `:android`: core Kotlin API, JNI bindings, IMAP/SMTP/JMAP clients, manager contracts, and local/offline APIs.
 - `:android-turso-store`: optional encrypted Turso-backed account and credential store for `MailManager`.
 - `:android-turso-cloud`: optional Turso Cloud management API client backed by the native Rust HTTP client.
+
+All three modules require Android API 23 or newer. The core AAR must package
+`libmail_jni.so` for every ABI enabled by the consuming application.
 
 ## Guides
 
@@ -27,3 +32,13 @@ Start with [Getting started](api/getting-started.md), then choose
 that matches your account. Applications managing multiple stored accounts
 should continue with [Storage and offline operation](api/storage.md) and
 [MailManager](api/manager.md).
+
+## Lifecycle at a glance
+
+1. Call `MailClient.init(...)` once, or let `MailManager.initialize()` do it.
+2. Open one `MailClient` or `JmapClient` per active protocol session.
+3. Close clients when their account or owning component is no longer active.
+
+Mail and store operations that can block are suspending functions; watch and
+observation APIs return cold Kotlin `Flow` values. Collect flows from a
+lifecycle-aware coroutine scope and cancel collection when the owner stops.

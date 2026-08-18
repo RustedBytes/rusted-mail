@@ -6,7 +6,9 @@ Use the low-level mail client for provider discovery, mailbox access, message re
 
 ## Core Mail Client
 
-`MailClient` is the low-level IMAP/SMTP client.
+`MailClient` is the low-level IMAP/SMTP client. Each instance owns one native
+IMAP session and is not an account registry. Keep it scoped to the account that
+created it and close it when finished.
 
 Open a session:
 
@@ -27,6 +29,9 @@ Close the session:
 ```kotlin
 client.close()
 ```
+
+Use `try`/`finally` around longer-lived direct-client work. Closing a client
+invalidates its session; subsequent calls return a `NOT_FOUND` error.
 
 Credential types:
 
@@ -125,9 +130,13 @@ client.streamAttachmentChunks(
     index = 0,
     request = AttachmentChunkRequest(length = 256 * 1024)
 ).collect { chunk ->
-    // Append chunk.base64 until chunk.eof is true.
+    output.write(Base64.decode(chunk.base64, Base64.DEFAULT))
 }
 ```
+
+`offset` and `length` describe decoded attachment bytes. Decode each chunk
+independently; do not concatenate padded Base64 strings and decode them as one
+payload. Collection stops after the first chunk whose `eof` is `true`.
 
 ## Search, Sort, and Thread
 
@@ -204,8 +213,17 @@ client.expunge()
 ```
 
 UID sets accept common IMAP shapes such as `"42"`, `"1:10"`, or `"1,4,9"`.
+Mutation methods default to `INBOX`; pass `mailbox`/`sourceMailbox` explicitly
+when IDs came from another mailbox. `copy` returns UID mapping information when
+the server supplies it, while `move` returns only after the move operation has
+completed.
 
 ## Sending Mail
+
+Sending requires a non-null SMTP configuration on the account used to open the
+client. A successful SMTP submission does not place a copy in Sent; use
+`sendAndSave` when the application wants the library to discover the Sent
+mailbox and append a copy.
 
 Send:
 
@@ -269,7 +287,17 @@ val signed = SendRequest(
 )
 ```
 
-`OutboundCrypto` supports `SMIME` and `OPENPGP` with `SIGN`, `ENCRYPT`, and `SIGN_AND_ENCRYPT` modes. Key material is supplied per request and is not persisted by the native library. `OPENPGP` is implemented with Sequoia's RustCrypto backend. `SMIME` is compiled without OpenSSL and uses pure-Rust CMS/S/MIME crates for opaque signed-data signing, detached multipart signing when `detachedSignature = true`, recipient-certificate encryption, and sign-then-encrypt composition. S/MIME signing accepts RSA PKCS#8/PKCS#1, P-256 PKCS#8, and P-384 PKCS#8 private keys; encrypted PKCS#8 keys are supported when `CryptoKeyMaterial.passphrase` is supplied. Host-side interoperability tests cover OpenSSL-generated signed/encrypted input and OpenSSL verification/decryption of library-generated signed/encrypted output. Unsupported S/MIME private-key formats or algorithms fail with `MailErrorCode.CRYPTO`; the library does not silently send an unprotected message.
+`OutboundCrypto` supports `SMIME` and `OPENPGP` with `SIGN`, `ENCRYPT`, and
+`SIGN_AND_ENCRYPT` modes. Key material is supplied per request and is not
+persisted by the native library. `OPENPGP` is implemented with Sequoia's
+RustCrypto backend. `SMIME` is compiled without OpenSSL and uses pure-Rust
+CMS/S/MIME crates for opaque signed-data signing, detached multipart signing
+when `detachedSignature = true`, recipient-certificate encryption, and
+sign-then-encrypt composition. S/MIME signing accepts RSA PKCS#8/PKCS#1, P-256
+PKCS#8, and P-384 PKCS#8 private keys; encrypted PKCS#8 keys are supported when
+`CryptoKeyMaterial.passphrase` is supplied. Unsupported private-key formats or
+algorithms fail with `MailErrorCode.CRYPTO`; the library does not silently send
+an unprotected message.
 
 Message-level OpenPGP and S/MIME are preview features in this crate. They depend
 on upstream OpenPGP, CMS/ASN.1, RSA, and ECC crates that still include

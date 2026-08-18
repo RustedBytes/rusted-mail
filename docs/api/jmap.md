@@ -2,7 +2,9 @@
 
 [← Kotlin API guide](../API.md)
 
-Open JMAP sessions and manage mailboxes and messages through the typed Android client.
+Open JMAP sessions and manage mailboxes and messages through the typed Android
+client. Each `JmapClient` owns one native session; close it when the owning
+account or coroutine scope is finished.
 
 ## JMAP Client
 
@@ -11,12 +13,17 @@ Open a JMAP session:
 ```kotlin
 val jmap = JmapClient.open(
     JmapConfig(
-        url = "https://jmap.example.com/.well-known/jmap",
+        url = "https://jmap.example.com",
         credential = Credential.OAuth(accessToken),
         username = "user@example.com"
     )
 )
 ```
+
+Pass the HTTPS server base URL without a trailing slash. The client appends
+`/.well-known/jmap` to discover the session resource. Private/local targets are
+rejected by default; configure the runtime allowlist before opening the session
+when an enterprise deployment intentionally uses them.
 
 Session and mailbox APIs:
 
@@ -49,6 +56,10 @@ jmap.setEmailMailboxes(email.id, listOf("archive-mailbox-id"))
 jmap.destroyEmail(email.id)
 ```
 
+Mailbox and email identifiers are opaque, account-scoped strings. Do not parse
+them or reuse them with a different JMAP account. Update methods may return
+`null` when the server reports no updated object representation.
+
 Import raw email:
 
 ```kotlin
@@ -60,6 +71,10 @@ jmap.importEmail(
     )
 )
 ```
+
+`rawBase64` is the complete RFC 5322 message encoded as Base64. Its decoded size
+is checked against `limits.maxMessageBytes`; avoid loading arbitrarily large or
+untrusted input into memory before applying an app-side limit.
 
 Close:
 
