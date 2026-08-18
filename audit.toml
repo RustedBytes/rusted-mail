@@ -1,0 +1,6 @@
+[advisories]
+# RUSTSEC-2023-0071 affects rsa versions pulled by Sequoia OpenPGP and S/MIME
+# dependencies. Upstream currently has no fixed release path for this advisory.
+# Keep message-level OpenPGP/S/MIME features documented as preview-only until
+# this ignore can be removed.
+ignore = ["RUSTSEC-2023-0071"]

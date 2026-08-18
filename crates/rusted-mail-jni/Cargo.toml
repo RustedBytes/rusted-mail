@@ -1,0 +1,33 @@
+[package]
+name = "rusted-mail-jni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "JNI bindings for the rusted-mail protocol and storage engine"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rusted-mail-jni"
+readme = "README.md"
+license.workspace = true
+keywords = ["email", "jni", "imap", "smtp", "jmap"]
+categories = ["email", "api-bindings"]
+include = ["/src/**", "/Cargo.toml", "/LICENSE", "/README.md"]
+
+[features]
+default = []
+turso-native-sync = ["rusted-mail/turso-native-sync"]
+crypto-openpgp = ["rusted-mail/crypto-openpgp"]
+crypto-smime = ["rusted-mail/crypto-smime"]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+dashmap = "6.2.1"
+jni = "0.22.4"
+once_cell = "1.21.4"
+rusted-mail = { version = "0.1.0", path = "../rusted-mail" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1.44"

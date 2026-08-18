@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "crates/**"
+      - "audit.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "android/src/**/*.kt"
+      - "android/src/main/AndroidManifest.xml"
+      - "android/build.gradle.kts"
+      - "android/turso-store/**"
+      - "android/turso-cloud/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "gradle/**"
+      - "gradlew"
+      - "gradlew.bat"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "audit.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "android/src/**/*.kt"
+      - "android/src/main/AndroidManifest.xml"
+      - "android/build.gradle.kts"
+      - "android/turso-store/**"
+      - "android/turso-cloud/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "gradle/**"
+      - "gradlew"
+      - "gradlew.bat"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
+
+jobs:
+  supply-chain:
+    name: Supply-chain checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dependency review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: RustSec audit
+        run: cargo audit --ignore RUSTSEC-2023-0071
+
+  checks:
+    name: Rust and Android checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Configure Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Rust format
+        run: cargo fmt --check
+
+      - name: Rust check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Rust workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Python extension tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'maturin>=1.9,<2' --group crates/rusted-mail-python/pyproject.toml:dev
+          ruff format --check crates/rusted-mail-python/python crates/rusted-mail-python/tests
+          ruff check crates/rusted-mail-python/python crates/rusted-mail-python/tests
+          pyright --project crates/rusted-mail-python/pyproject.toml
+          maturin build --locked --manifest-path crates/rusted-mail-python/Cargo.toml --out /tmp/rusted-mail-wheels
+          python -m pip install /tmp/rusted-mail-wheels/*.whl
+          python -m unittest discover -s crates/rusted-mail-python/tests
+
+      - name: Android unit tests
+        run: ./gradlew :android:testDebugUnitTest :android-turso-store:testDebugUnitTest :android-turso-cloud:testDebugUnitTest checkNoRawNativeClientAccess --no-daemon
+
+      - name: Android source compile
+        run: ./gradlew :android:compileReleaseSources :android-turso-store:compileReleaseSources :android-turso-cloud:compileReleaseSources --no-daemon

@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/rusted-mail",
+    "crates/rusted-mail-jni",
+    "crates/rusted-mail-android",
+    "crates/rusted-mail-python",
+]
+default-members = ["crates/rusted-mail"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/RustedBytes/rusted-mail"
+homepage = "https://github.com/RustedBytes/rusted-mail"
+license = "MIT"

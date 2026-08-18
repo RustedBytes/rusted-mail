@@ -1,0 +1,12 @@
+/target
+/.gradle
+/.kotlin
+/build
+/android/build
+/android/turso-store/build
+/android/turso-cloud/build
+/mail-app/build
+/local.properties
+/android/src/main/jniLibs
+/.gradle
+vendor/imap-rs-client-*/target

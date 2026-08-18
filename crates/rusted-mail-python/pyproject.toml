@@ -1,0 +1,64 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rusted-mail"
+dynamic = ["version"]
+description = "Typed async Python bindings for the Rusted Mail engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Rusted Bytes" }]
+keywords = ["email", "imap", "smtp", "jmap", "asyncio"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Rust",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/RustedBytes/rusted-mail"
+Repository = "https://github.com/RustedBytes/rusted-mail"
+Documentation = "https://github.com/RustedBytes/rusted-mail/tree/main/crates/rusted-mail-python"
+
+[dependency-groups]
+dev = [
+  "pyright>=1.1.400,<2",
+  "ruff>=0.12,<1",
+]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "rusted_mail._rusted_mail"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+src = ["python"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]
+
+[tool.pyright]
+include = ["python", "tests"]
+extraPaths = ["python"]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+reportMissingModuleSource = false
+reportMissingTypeStubs = false
+reportPrivateUsage = false
+reportUnusedFunction = false

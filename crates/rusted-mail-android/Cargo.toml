@@ -1,0 +1,27 @@
+[package]
+name = "rusted-mail-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Android native library packaging for rusted-mail JNI bindings"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rusted-mail-android"
+readme = "README.md"
+license.workspace = true
+keywords = ["email", "android", "jni", "imap", "jmap"]
+categories = ["email", "api-bindings"]
+include = ["/src/**", "/Cargo.toml", "/LICENSE", "/README.md"]
+
+[features]
+default = []
+turso-native-sync = ["rusted-mail-jni/turso-native-sync"]
+crypto-openpgp = ["rusted-mail-jni/crypto-openpgp"]
+crypto-smime = ["rusted-mail-jni/crypto-smime"]
+
+[lib]
+name = "mail_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+rusted-mail-jni = { version = "0.1.0", path = "../rusted-mail-jni" }

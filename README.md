@@ -1,0 +1,272 @@
+# Rusted Mail
+
+[![CI](https://github.com/RustedBytes/rusted-mail/actions/workflows/ci.yml/badge.svg)](https://github.com/RustedBytes/rusted-mail/actions/workflows/ci.yml)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-93450a.svg?logo=rust)](https://www.rust-lang.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A typed, asynchronous mail engine for Rust, Python, and Android. Rusted Mail combines
+IMAP, SMTP, JMAP, provider discovery, local storage, and offline operations
+behind native Rust and Kotlin APIs.
+
+The engine is independent of JNI. Rust applications can use `rusted-mail`
+directly, while Android applications use the coroutine-based Kotlin API backed
+by the same engine.
+
+> **Project status:** Rusted Mail is pre-1.0. It is suitable for integration and
+> evaluation, but public APIs may evolve before a stable release.
+
+## Why Rusted Mail?
+
+- **One mail engine:** IMAP receive and management, SMTP sending, and JMAP
+  workflows share a consistent model.
+- **Typed public APIs:** Rust callers use builders, owned sessions, request
+  types, and structured errors rather than the internal JSON protocol.
+- **Android-ready:** Kotlin suspending functions and `Flow` APIs are packaged
+  with native libraries for common Android ABIs.
+- **Offline-capable:** local message storage, search, queued operations, and
+  replay support are built into the engine.
+- **Secure defaults:** TLS-first server configuration, private-network target
+  controls, bounded requests, and redacted credential debug output.
+- **Small default surface:** JNI, Android packaging, Turso synchronization,
+  OpenPGP, and S/MIME are opt-in boundaries.
+
+## Package structure
+
+| Package or module | Purpose | Intended consumer |
+| --- | --- | --- |
+| [`rusted-mail`](crates/rusted-mail) | Protocol, discovery, storage, and message engine | Rust applications and libraries |
+| [`rusted-mail-jni`](crates/rusted-mail-jni) | JNI exports and asynchronous callback bridge | Native integration layers |
+| [`rusted-mail-android`](crates/rusted-mail-android) | Android `cdylib` producing `libmail_jni.so` | Android packaging |
+| [`rusted-mail-python`](crates/rusted-mail-python) | Async Python extension and typed facade | Python 3.10+ applications |
+| [`android`](android) | Kotlin API and Android library module | Android applications |
+
+The separation keeps the core crate publishable on crates.io without a JNI or
+Android dependency. Patched IMAP and JMAP code is internalized in
+`rusted-mail`, so published packages do not rely on local Cargo patches.
+
+## Rust quick start
+
+Add the engine and an async runtime:
+
+```toml
+[dependencies]
+rusted-mail = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Create an account, connect, fetch mail, and send a message:
+
+```rust
+use rusted_mail::{
+    AccountConfig, Credentials, FetchOptions, MailEngine, Message, ServerConfig,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let account = AccountConfig::builder("alice@example.com")
+        .credentials(Credentials::password("application-password"))
+        .imap(ServerConfig::tls("imap.example.com", 993))
+        .smtp(ServerConfig::start_tls("smtp.example.com", 587))
+        .build()?;
+
+    let engine = MailEngine::new();
+    let session = engine.connect_imap(account).await?;
+
+    let messages = session
+        .fetch(FetchOptions::new("1:*").mailbox("INBOX").limit(25))
+        .await?;
+    println!("Fetched {} messages", messages.len());
+
+    let message = Message::builder()
+        .to("bob@example.com")
+        .subject("Hello")
+        .text("Sent with Rusted Mail")
+        .build()?;
+    session.send(message).await?;
+    session.close().await?;
+
+    Ok(())
+}
+```
+
+The Rust API also provides JMAP sessions, provider discovery, mailbox
+management, typed searches and message actions, attachment helpers, and
+structured error codes. See the [engine guide](crates/rusted-mail/README.md)
+and generated rustdoc for the complete public surface.
+
+## Python quick start
+
+The `rusted-mail` Python distribution provides native `asyncio` bindings and a
+fully typed standard-library facade:
+
+```python
+from rusted_mail import AccountConfig, MailEngine, PasswordCredentials, ServerConfig
+
+account = AccountConfig(
+    email="alice@example.com",
+    credentials=PasswordCredentials("application-password"),
+    imap=ServerConfig("imap.example.com", 993),
+)
+
+engine = MailEngine()
+async with await engine.connect_imap(account) as mail:
+    for message in await mail.fetch():
+        print(message.subject)
+```
+
+See the [Python package guide](crates/rusted-mail-python/README.md) for source
+installation, SMTP and JMAP examples, structured errors, and development
+commands.
+
+## Android quick start
+
+Rusted Mail's Android API uses Kotlin coroutines. Initialize the runtime once,
+then open and own a client for each account session:
+
+```kotlin
+MailClient.init(RuntimeConfig(logLevel = "info"))
+
+val client = MailClient.open(
+    AccountConfig(
+        email = "alice@example.com",
+        username = "alice@example.com",
+        credential = Credential.Password(appPassword),
+        imap = ServerConfig("imap.example.com", 993, TlsMode.Tls),
+        smtp = ServerConfig("smtp.example.com", 587, TlsMode.StartTls),
+    )
+)
+
+try {
+    val messages = client.fetchMessages(
+        FetchQuery(mailbox = "INBOX", limit = 25)
+    )
+
+    client.send(
+        SendRequest(
+            to = listOf("bob@example.com"),
+            subject = "Hello",
+            text = "Sent with Rusted Mail",
+        )
+    )
+} finally {
+    client.close()
+}
+```
+
+Mailbox changes are available as a cancellable `Flow`:
+
+```kotlin
+client.watchMailboxEvents(IdleRequest(mailbox = "INBOX")).collect { event ->
+    // Refresh summaries, flags, or local state.
+}
+```
+
+See the [Android integration guide](android/README.md) for AAR packaging,
+configuration, lifecycle rules, and more examples. The complete Kotlin API is
+documented in [docs/API.md](docs/API.md).
+
+## Capabilities
+
+| Area | Included functionality |
+| --- | --- |
+| IMAP | mailbox listing and selection, search, sort, thread, fetch, flags, move/copy, archive, spam, trash, expunge, quota, namespace, and mailbox event polling |
+| SMTP | send, reply, forward, drafts, and send-and-save workflows |
+| JMAP | session discovery, mailboxes, email queries, import, keyword updates, mailbox assignment, and destroy operations |
+| Attachments | metadata, fetching, and chunked streaming with configurable size limits |
+| Discovery | built-in provider presets, Thunderbird autoconfig, ISPDB, DNS SRV, and conventional-host probing |
+| Local data | JSON-backed cache, local search, offline operation queue, and replay |
+| Integration | OAuth token hooks, structured logging, typed errors, and Kotlin coroutine adapters |
+
+## Cargo features
+
+No optional feature is enabled by default.
+
+| Feature | Effect |
+| --- | --- |
+| `turso-native-sync` | Enables Turso native synchronization |
+| `crypto-openpgp` | Enables preview OpenPGP message processing |
+| `crypto-smime` | Enables preview S/MIME message processing |
+
+`maik-integration` exists only for the optional SMTP integration test suite; it
+is not an application feature.
+
+## Build from source
+
+Host development requires Rust 1.95 or newer. Android builds additionally
+require Java 21, Android SDK 36, an Android NDK, and
+[`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk).
+
+Run the Rust quality gates:
+
+```bash
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo package --locked --allow-dirty -p rusted-mail
+```
+
+Build native libraries and the Android AAR:
+
+```bash
+cargo install cargo-ndk
+./scripts/build-android.sh
+./gradlew :android:assembleRelease
+```
+
+The native build produces `libmail_jni.so` for `arm64-v8a`, `armeabi-v7a`,
+and `x86_64`. The library name intentionally remains `mail_jni` for
+`System.loadLibrary("mail_jni")` compatibility. Android currently targets
+`minSdk 23` and compiles against SDK 36.
+
+## Architecture
+
+```text
+Rust application ──────────────────────────────> rusted-mail
+
+Python application
+  └─ typed asyncio API (`rusted-mail` distribution)
+       └─ native extension (`rusted-mail-python`)
+            └─ protocol engine (`rusted-mail`)
+
+Android application
+  └─ Kotlin coroutine API (`android`)
+       └─ libmail_jni.so (`rusted-mail-android`)
+            └─ JNI bridge (`rusted-mail-jni`)
+                 └─ protocol and storage engine (`rusted-mail`)
+```
+
+## Security and data handling
+
+- Credentials are redacted from Rust debug output and should never be written
+  to application logs.
+- TLS or STARTTLS is required by the typed server configuration.
+- Network policy and request limits are configurable through the runtime API.
+- The JSON local store is plaintext. Applications storing sensitive mail
+  should use encrypted device storage or the encrypted Turso-backed option.
+- CI runs RustSec auditing and dependency review. The documented temporary
+  advisory exception is recorded in [`audit.toml`](audit.toml).
+- OpenPGP and S/MIME support is feature-gated and considered preview quality.
+
+## Repository map
+
+```text
+crates/rusted-mail/          Rust engine and public API
+crates/rusted-mail-jni/      JNI bindings
+crates/rusted-mail-android/  Android shared-library target
+android/                     Kotlin API and AAR module
+android/turso-store/         Android local-store integration
+android/turso-cloud/         Android cloud-sync integration
+docs/                        Kotlin API reference
+scripts/                     Native build helpers
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Keep changes scoped to the appropriate
+package boundary, add tests for behavior changes, and run the Rust and Android
+checks relevant to your change before opening a pull request.
+
+## License
+
+Rusted Mail is available under the [MIT License](LICENSE).

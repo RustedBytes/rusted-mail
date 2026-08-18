@@ -1,0 +1,121 @@
+[package]
+name = "rusted-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Protocol and storage engine for IMAP, SMTP, and JMAP mail clients"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rusted-mail"
+readme = "README.md"
+license.workspace = true
+keywords = ["email", "imap", "smtp", "jmap", "mail"]
+categories = ["email", "network-programming"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/THIRD_PARTY_LICENSES/**",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+]
+
+[features]
+default = []
+maik-integration = []
+turso-native-sync = ["turso/sync"]
+crypto-openpgp = [
+    "dep:sequoia-openpgp",
+    "sequoia-openpgp/crypto-rust",
+    "sequoia-openpgp/allow-experimental-crypto",
+    "sequoia-openpgp/allow-variable-time-crypto",
+    "sequoia-openpgp/compression-deflate",
+]
+crypto-smime = [
+    "dep:aes-kw",
+    "dep:ansi-x963-kdf",
+    "dep:cms",
+    "dep:const-oid",
+    "dep:cryptographic-message-syntax",
+    "dep:rasn-smime",
+    "dep:rasn-cms",
+    "dep:rasn-pkix",
+    "dep:der",
+    "dep:elliptic-curve",
+    "dep:p256",
+    "dep:p384",
+    "dep:pkcs8-ec",
+    "dep:primefield",
+    "dep:rsa",
+    "rsa/pkcs5",
+    "dep:sha2",
+    "dep:signature",
+    "dep:smime-tree",
+    "dep:spki",
+    "dep:x509-cert",
+]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+anyhow = "1.0.103"
+ahash = { version = "0.8", features = ["serde"] }
+async-compression = { version = "0.4.42", features = ["tokio", "zlib"] }
+async-stream = "0.3"
+base64 = "0.22.1"
+bytes = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "6.2.1"
+futures-util = "0.3"
+getrandom = "0.3.4"
+imap-core = { package = "imap-rs-core", version = "=0.2.3" }
+lettre = { version = "0.11.22", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls-tls", "rustls", "webpki-roots"] }
+libc = "0.2.178"
+mail-parser = "0.11.4"
+maybe-async = "0.2"
+once_cell = "1.21.4"
+parking_lot = "0.12"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha1 = "0.10.6"
+thiserror = "2.0.18"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tokio-rustls = "0.26.4"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+turso = { version = "0.6.1", default-features = false }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "http2", "stream"] }
+rustls = { version = "0.23.41", features = ["ring"] }
+rustls-pki-types = "1.14"
+url = "2.5.8"
+percent-encoding = "2.3.2"
+quick-xml = "0.41.0"
+hickory-resolver = "0.26.1"
+aes-kw = { version = "0.3.1", optional = true }
+ansi-x963-kdf = { version = "0.1.0-rc.2", optional = true }
+cryptographic-message-syntax = { version = "0.28.0", optional = true }
+cms = { version = "=0.3.0-pre.2", optional = true }
+const-oid = { version = "0.10", features = ["db"], optional = true }
+der = { version = "0.8.0", optional = true }
+elliptic-curve = { version = "=0.14.0-rc.32", default-features = false, features = ["ecdh"], optional = true }
+p256 = { version = "=0.14.0-rc.9", default-features = false, features = ["ecdh", "ecdsa", "pkcs8"], optional = true }
+p384 = { version = "=0.14.0-rc.9", default-features = false, features = ["ecdh", "ecdsa", "pkcs8"], optional = true }
+pkcs8-ec = { package = "pkcs8", version = "0.11", default-features = false, features = ["getrandom"], optional = true }
+primefield = { version = "=0.14.0-rc.9", optional = true }
+rasn-smime = { version = "0.28.13", optional = true }
+rasn-cms = { version = "0.28.13", optional = true }
+rasn-pkix = { version = "0.28.13", optional = true }
+rsa = { version = "=0.10.0-rc.18", optional = true }
+sequoia-openpgp = { version = "2.3.0", default-features = false, optional = true }
+sha2 = { version = "0.11", optional = true }
+signature = { version = "=3.0.0-rc.10", optional = true }
+smime-tree = { version = "0.3.3", optional = true }
+spki = { version = "0.8", optional = true }
+x509-cert = { version = "=0.3.0-rc.4", default-features = false, features = ["std"], optional = true }
+webpki-roots = "1.0"
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+getrandom = "0.3.4"
+rcgen = "0.14.8"

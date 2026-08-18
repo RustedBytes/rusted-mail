@@ -1,0 +1,135 @@
+threads = 0
+exclude_paths = [
+    "target",
+    ".git",
+    "node_modules",
+    "vendor",
+]
+
+# Project-specific false positives:
+# - Q0004: detector reports "crate cycle" for normal internal module dependencies.
+# - Q0011: duplicate versions are transitive Cargo.lock entries, not direct deps.
+# - Q0012: Turso sync/local/remote support intentionally uses cfg-gated code.
+# - Q0024: repeated JNI Env/class/id/json parameters are imposed by JNI ABI.
+# - Q0041: duplicate match arms are deliberate protocol/token normalization cases.
+# - Q0077: manual Debug impls redact credentials/attachment payloads.
+# - Q0083: DashMap lookups are reported as std mutex usage in async helpers.
+# - Q0085: mail sessions and local store access intentionally serialize protocol/DB
+#   operations across awaits with async-aware locks.
+# - Q0079: session/runtime/store locks are independent and have no reverse lock path.
+# - Q0081: native_async's spawned future is Send; the builder closure runs synchronously.
+ignore_findings = [
+    "Q0004",
+    "Q0011",
+    "Q0012",
+    "Q0024",
+    "Q0041",
+    "Q0077",
+    "Q0079",
+    "Q0081",
+    "Q0083",
+    "Q0085",
+]
+min_severity = "info"
+precision = "conservative"
+
+[thresholds.arch]
+god_module_loc = 2500
+god_module_items = 120
+public_api_ratio = 0.7
+feature_concentration = 15
+hidden_global_state = 5
+
+[thresholds.design]
+large_trait_methods = 15
+excessive_generics = 5
+deep_trait_bounds = 4
+wide_hierarchy = 30
+fat_impl_methods = 20
+god_struct_fields = 32
+primitive_obsession_fields = 4
+data_clumps_args = 3
+data_clumps_occurrences = 3
+stringly_typed_fields = 3
+large_error_enum_variants = 12
+
+[thresholds.impl]
+long_function_loc = 50
+long_closure_loc = 140
+deep_closure_nesting = 3
+cyclomatic_complexity = 15
+too_many_arguments = 7
+deep_match_nesting = 3
+deep_if_else = 4
+excessive_unwrap = 3
+large_enum_variants = 20
+long_method_chain = 6
+lifetime_explosion = 4
+unsafe_block_overuse = 5
+deeply_nested_type = 5
+interior_mutability_abuse = 5
+
+[thresholds.concurrency]
+large_future_loc = 100
+arc_mutex_overuse = 3
+
+[thresholds.unsafe]
+unsafe_without_comment = true
+
+[policy]
+skip_tests = true
+test_path_markers = [
+    "tests",
+    "test",
+    "tests.rs",
+    "_tests.rs",
+    "fuzz",
+    "fuzz_targets",
+]
+skip_examples = true
+skip_benches = true
+skip_generated = true
+skip_macro_heavy_files = true
+skip_data_carrier_structs = true
+skip_template_structs = true
+data_carrier_struct_suffixes = [
+    "Activity",
+    "Command",
+    "Config",
+    "ConfigFile",
+    "Descriptor",
+    "Details",
+    "Dto",
+    "DTO",
+    "Entry",
+    "Event",
+    "Failure",
+    "Finding",
+    "FormData",
+    "Grant",
+    "Hit",
+    "Inspection",
+    "Item",
+    "Link",
+    "Metrics",
+    "Notification",
+    "Options",
+    "Outcome",
+    "Overview",
+    "Page",
+    "Query",
+    "Report",
+    "Request",
+    "Response",
+    "Result",
+    "Settings",
+    "SettingsFile",
+    "Session",
+    "Snapshot",
+    "Stats",
+    "Summary",
+    "Template",
+    "Variant",
+    "View",
+    "Vulnerability",
+]
