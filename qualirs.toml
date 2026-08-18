@@ -12,23 +12,31 @@ exclude_paths = [
 # - Q0012: Turso sync/local/remote support intentionally uses cfg-gated code.
 # - Q0024: repeated JNI Env/class/id/json parameters are imposed by JNI ABI.
 # - Q0041: duplicate match arms are deliberate protocol/token normalization cases.
+# - Q0073: reported constructors already delegate to derived/implemented Default.
 # - Q0077: manual Debug impls redact credentials/attachment payloads.
 # - Q0083: DashMap lookups are reported as std mutex usage in async helpers.
+# - Q0084: tokio broadcast Receiver::recv is asynchronous, not a blocking channel call.
 # - Q0085: mail sessions and local store access intentionally serialize protocol/DB
 #   operations across awaits with async-aware locks.
 # - Q0079: session/runtime/store locks are independent and have no reverse lock path.
 # - Q0081: native_async's spawned future is Send; the builder closure runs synchronously.
+# - Q0090: safe Option::as_mut calls are misidentified as unsafe mutable-reference casts.
+# - Q0091: __android_log_print is wrapped by android_debug_log, which validates all C strings.
 ignore_findings = [
     "Q0004",
     "Q0011",
     "Q0012",
     "Q0024",
     "Q0041",
+    "Q0073",
     "Q0077",
     "Q0079",
     "Q0081",
     "Q0083",
+    "Q0084",
     "Q0085",
+    "Q0090",
+    "Q0091",
 ]
 min_severity = "info"
 precision = "conservative"

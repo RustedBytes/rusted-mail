@@ -2,7 +2,7 @@
 
 use super::{
     MailJniError, NEXT_TEMP_FILE_ID, OpenOptions, OpenOptionsExt, Ordering, Path, PathBuf,
-    StoreSnapshot, SystemTime, UNIX_EPOCH, Write,
+    StoreSnapshot, SystemTime, UNIX_EPOCH, Write, warn,
 };
 
 pub(super) fn ensure_store_file(path: &Path) -> Result<(), MailJniError> {
@@ -71,7 +71,13 @@ pub(super) fn write_snapshot_at(path: &Path, snapshot: &StoreSnapshot) -> Result
             .map_err(|e| MailJniError::Internal(format!("failed to sync local store: {e}")))?;
     }
     if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(cleanup_error) = std::fs::remove_file(&tmp) {
+            warn!(
+                path = %tmp.display(),
+                error = %cleanup_error,
+                "failed to remove temporary local store after rename failure"
+            );
+        }
         return Err(MailJniError::Internal(format!(
             "failed to replace local store: {error}"
         )));

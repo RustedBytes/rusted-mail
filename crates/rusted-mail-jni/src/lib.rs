@@ -253,6 +253,9 @@ fn validate_jstring_pre_copy_size(env: &mut Env<'_>, value: &JString<'_>) -> Jni
         return Err(JniError::JavaException);
     }
 
+    // `env` is valid for this native call, `value` is non-null, and no exception is
+    // pending. JNI keeps the local reference valid and does not retain it here.
+    // SAFETY: the checked JNI environment and string reference satisfy the call contract.
     let len = unsafe {
         let raw_env = env.get_raw();
         let interface = *raw_env;

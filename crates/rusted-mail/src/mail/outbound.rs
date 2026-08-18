@@ -6,7 +6,7 @@ use super::{
     MailAttachment, MailJniError, Mailbox, Mechanism, Message, MessageBuilder, MessageCryptoStatus,
     MessagePriority, MultiPart, ReplyRequest, SendAndSaveComposition, SendRequest, ServerConfig,
     SinglePart, SmtpAuthMechanism, SmtpCredentials, SmtpResponse, SmtpSendError, SocketAddr,
-    TlsMode, TlsParameters, attachment_content_bytes, debug, protect_outbound,
+    TlsMode, TlsParameters, attachment_content_bytes, debug, protect_outbound, warn,
 };
 
 #[cfg(test)]
@@ -461,7 +461,9 @@ pub(crate) async fn send_smtp_over_vetted_addrs(
     connection.auth(&mechanisms, &credentials).await?;
     match connection.send(&composed.envelope, &composed.raw).await {
         Ok(response) => {
-            let _ = connection.quit().await;
+            if let Err(error) = connection.quit().await {
+                warn!(error = %error, "failed to close SMTP connection cleanly after send");
+            }
             Ok(response)
         }
         Err(error) => {
@@ -483,7 +485,9 @@ pub(crate) async fn check_smtp_over_vetted_addrs(
     let mut connection = connect_smtp_over_vetted_addrs(smtp, addrs, timeout).await?;
     match connection.auth(&mechanisms, &credentials).await {
         Ok(_) => {
-            let _ = connection.quit().await;
+            if let Err(error) = connection.quit().await {
+                warn!(error = %error, "failed to close SMTP connection cleanly after check");
+            }
             Ok(())
         }
         Err(error) => {

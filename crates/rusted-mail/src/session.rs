@@ -89,6 +89,8 @@ fn android_debug_log(message: &str) {
     let Ok(message) = CString::new(message) else {
         return;
     };
+    // SAFETY: all three pointers come from live `CString` values, the format is the
+    // fixed `%s` literal, and Android's logging API only reads them during this call.
     unsafe {
         __android_log_print(4, tag.as_ptr(), fmt.as_ptr(), message.as_ptr());
     }

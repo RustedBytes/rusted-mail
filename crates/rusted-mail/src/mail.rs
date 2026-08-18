@@ -23,7 +23,7 @@ use lettre::transport::smtp::{
 #[cfg(test)]
 use lettre::{AsyncSmtpTransport, Tokio1Executor};
 use mail_parser::{Message as ParsedMessage, MessageParser, MimeHeaders, PartType};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::crypto::{
     decrypt_raw_message_crypto, inspect_message_crypto, inspect_raw_message_crypto,
