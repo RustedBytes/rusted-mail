@@ -2,21 +2,39 @@
 
 import asyncio
 import dataclasses
+import json
 import unittest
 
 import rusted_mail
 from rusted_mail import (
     Attachment,
+    BodyOptions,
+    CryptoDecryptionOptions,
+    CryptoKeyFormat,
+    CryptoKeyMaterial,
+    CryptoProtocol,
+    CryptoRecipient,
+    CryptoSigner,
+    CryptoVerificationOptions,
     ErrorCode,
+    JmapEmailImport,
+    JmapEmailQuery,
+    JmapEmailSort,
     MailEngine,
     MailError,
+    Message,
+    OutboundCrypto,
+    OutboundCryptoMode,
     PasswordCredentials,
     ProviderDiscovery,
+    SearchOptions,
+    SortCriterion,
+    SortOptions,
     TlsMode,
 )
 from rusted_mail._rusted_mail import NativeMailError
 from rusted_mail.errors import _await_native
-from rusted_mail.models import _decode
+from rusted_mail.models import _decode, _request_json
 
 
 class ModelTests(unittest.TestCase):
@@ -46,6 +64,66 @@ class ModelTests(unittest.TestCase):
     def test_public_exports_are_declared(self) -> None:
         self.assertEqual(rusted_mail.__version__, "0.1.0")
         self.assertIn("MailEngine", rusted_mail.__all__)
+
+    def test_rich_search_and_sort_use_core_wire_format(self) -> None:
+        payload = json.loads(
+            _request_json(
+                SortOptions(
+                    search=SearchOptions(body="needle", flagged=True),
+                    criteria=(SortCriterion.SUBJECT, SortCriterion.DATE),
+                    reverse=True,
+                )
+            )
+        )
+        self.assertEqual(payload["body"], "needle")
+        self.assertTrue(payload["flagged"])
+        self.assertEqual(payload["criteria"], ["SUBJECT", "DATE"])
+        self.assertNotIn("search", payload)
+
+    def test_crypto_material_is_redacted_and_serialized(self) -> None:
+        key = CryptoKeyMaterial(CryptoKeyFormat.PEM, "private-key", "passphrase")
+        self.assertNotIn("private-key", repr(key))
+        self.assertNotIn("passphrase", repr(key))
+
+        body = json.loads(
+            _request_json(
+                BodyOptions(
+                    crypto_verification=CryptoVerificationOptions(
+                        materials=(key,), require_valid_signature=True
+                    ),
+                    crypto_decryption=CryptoDecryptionOptions((key,)),
+                )
+            )
+        )
+        self.assertTrue(body["cryptoVerification"]["requireValidSignature"])
+        self.assertEqual(body["cryptoDecryption"]["materials"][0]["format"], "PEM")
+
+        message = Message(
+            to=("bob@example.com",),
+            subject="Encrypted",
+            crypto=OutboundCrypto(
+                CryptoProtocol.OPENPGP,
+                OutboundCryptoMode.SIGN_AND_ENCRYPT,
+                signer=CryptoSigner(key),
+                recipients=(CryptoRecipient(key),),
+            ),
+        )
+        outbound = json.loads(_request_json(message))
+        self.assertEqual(outbound["crypto"]["protocol"], "OPENPGP")
+        self.assertEqual(outbound["crypto"]["mode"], "SIGN_AND_ENCRYPT")
+
+    def test_jmap_import_and_sort_wire_format(self) -> None:
+        request = JmapEmailImport.from_bytes(
+            b"Subject: hello\r\n\r\nBody", ("inbox",), keywords=("$seen",)
+        )
+        payload = json.loads(_request_json(request))
+        self.assertNotIn("Subject", repr(request))
+        self.assertEqual(payload["mailboxIds"], ["inbox"])
+
+        query = json.loads(
+            _request_json(JmapEmailQuery(sort=(JmapEmailSort.RECEIVED_AT,)))
+        )
+        self.assertEqual(query["sort"], ["RECEIVED_AT"])
 
 
 class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):

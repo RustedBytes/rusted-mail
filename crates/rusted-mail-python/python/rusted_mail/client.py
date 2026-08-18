@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from types import TracebackType
 from typing import Any, TypeVar
 
@@ -9,34 +10,52 @@ from . import _rusted_mail as _native
 from .errors import _await_native, _json
 from .models import (
     AccountConfig,
+    AttachmentChunk,
+    AttachmentChunkOptions,
     AttachmentData,
     BodyOptions,
     CopyResult,
     FetchOptions,
+    ForwardMessage,
+    IdleOptions,
     ImapCapabilities,
+    ImapNamespace,
     JmapAccountConfig,
     JmapEmail,
+    JmapEmailImport,
     JmapEmailQuery,
     JmapMailbox,
+    JmapMailboxQuery,
     JmapQueryResult,
     JmapSessionInfo,
+    MailboxChangeEvent,
+    MailboxChanges,
     MailboxInfo,
+    MailboxQuota,
     MailboxStats,
     MailboxStatus,
     Message,
     MessageBody,
     MessageSet,
     MessageSummary,
+    MessageThread,
     ProviderDiscovery,
+    ReplyMessage,
+    SaveDraftResult,
     SearchOptions,
     SendAndSaveResult,
     SendResult,
+    SortOptions,
     SpecialFolders,
+    SyncOptions,
+    SyncResult,
+    ThreadOptions,
     _decode,
     _decode_many,
     _decode_optional,
     _decode_uids,
     _ignore,
+    _request_json,
 )
 
 _EngineT = TypeVar("_EngineT", bound="MailEngine")
@@ -75,6 +94,10 @@ class MailEngine:
         """Open an authenticated IMAP session, with SMTP when configured."""
         native = await _await_native(self._native.connect_imap(account._as_native()))
         return ImapSession(native)
+
+    async def check_smtp_connection(self, account: AccountConfig) -> None:
+        """Connect and authenticate to SMTP without sending a message."""
+        _ignore(await _json(self._native.check_smtp_connection(account._as_native())))
 
     async def connect_jmap(self, account: JmapAccountConfig) -> JmapSession:
         """Open an authenticated JMAP session."""
@@ -132,7 +155,7 @@ class ImapSession(_AsyncSession):
         return _decode(MailboxStats, await _json(self._native.mailbox_stats(mailbox)))
 
     async def select_mailbox(
-        self, mailbox: str, *, read_only: bool = False
+        self, mailbox: str, *, read_only: bool = True
     ) -> MailboxStatus:
         return _decode(
             MailboxStatus,
@@ -154,7 +177,7 @@ class ImapSession(_AsyncSession):
         options = options or BodyOptions()
         return _decode(
             MessageBody,
-            await _json(self._native.fetch_body(uid, options._as_native())),
+            await _json(self._native.fetch_body_json(uid, _request_json(options))),
         )
 
     async def fetch_attachment(
@@ -164,16 +187,136 @@ class ImapSession(_AsyncSession):
         return _decode(
             AttachmentData,
             await _json(
-                self._native.fetch_attachment(uid, index, options._as_native())
+                self._native.fetch_attachment_json(uid, index, _request_json(options))
             ),
         )
 
     async def search(self, options: SearchOptions | None = None) -> tuple[int, ...]:
         options = options or SearchOptions()
-        return _decode_uids(await _json(self._native.search(options._as_native())))
+        return _decode_uids(
+            await _json(self._native.search_json(_request_json(options)))
+        )
+
+    async def namespace(self) -> ImapNamespace:
+        """Return personal, other-user, and shared IMAP namespaces."""
+        return _decode(ImapNamespace, await _json(self._native.namespace()))
+
+    async def mailbox_quota(self, mailbox: str = "INBOX") -> MailboxQuota:
+        """Return quota roots and resources for a mailbox."""
+        return _decode(MailboxQuota, await _json(self._native.mailbox_quota(mailbox)))
+
+    async def sync_mailbox(self, options: SyncOptions | None = None) -> SyncResult:
+        """Synchronize a mailbox from known UID and modification state."""
+        options = options or SyncOptions()
+        return _decode(
+            SyncResult,
+            await _json(self._native.sync_mailbox(_request_json(options))),
+        )
+
+    async def fetch_attachment_chunk(
+        self,
+        uid: int,
+        index: int,
+        options: AttachmentChunkOptions | None = None,
+    ) -> AttachmentChunk:
+        """Fetch one independently decodable attachment byte range."""
+        options = options or AttachmentChunkOptions()
+        return _decode(
+            AttachmentChunk,
+            await _json(
+                self._native.fetch_attachment_chunk(uid, index, _request_json(options))
+            ),
+        )
+
+    async def stream_attachment_chunks(
+        self,
+        uid: int,
+        index: int,
+        options: AttachmentChunkOptions | None = None,
+    ) -> AsyncIterator[AttachmentChunk]:
+        """Yield attachment chunks until the native response reports EOF."""
+        options = options or AttachmentChunkOptions()
+        if options.length <= 0 or options.offset < 0:
+            raise ValueError("length must be positive and offset must be non-negative")
+        offset = options.offset
+        while True:
+            chunk = await self.fetch_attachment_chunk(
+                uid,
+                index,
+                AttachmentChunkOptions(
+                    mailbox=options.mailbox,
+                    mark_seen=options.mark_seen,
+                    offset=offset,
+                    length=options.length,
+                ),
+            )
+            yield chunk
+            if chunk.eof:
+                break
+            next_offset = chunk.offset + chunk.length
+            if next_offset <= offset:
+                raise RuntimeError("attachment chunk did not advance")
+            offset = next_offset
+
+    async def sorted_search(
+        self, options: SortOptions | None = None
+    ) -> tuple[int, ...]:
+        """Run server-side IMAP SORT."""
+        options = options or SortOptions()
+        return _decode_uids(
+            await _json(self._native.sorted_search(_request_json(options)))
+        )
+
+    async def thread(
+        self, options: ThreadOptions | None = None
+    ) -> tuple[MessageThread, ...]:
+        """Run server-side IMAP THREAD."""
+        options = options or ThreadOptions()
+        return _decode_many(
+            MessageThread,
+            await _json(self._native.thread(_request_json(options))),
+        )
+
+    async def wait_for_mailbox_changes(
+        self, options: IdleOptions | None = None
+    ) -> MailboxChanges:
+        """Collect one bounded batch of IMAP IDLE events."""
+        options = options or IdleOptions()
+        return _decode(
+            MailboxChanges,
+            await _json(self._native.wait_for_mailbox_changes(_request_json(options))),
+        )
+
+    async def watch_mailbox_changes(
+        self, options: IdleOptions | None = None
+    ) -> AsyncIterator[MailboxChanges]:
+        """Yield consecutive bounded IMAP IDLE batches until cancelled."""
+        options = options or IdleOptions()
+        while True:
+            yield await self.wait_for_mailbox_changes(options)
+
+    async def watch_mailbox_events(
+        self, options: IdleOptions | None = None
+    ) -> AsyncIterator[MailboxChangeEvent]:
+        """Yield individual IMAP IDLE events until cancelled."""
+        async for changes in self.watch_mailbox_changes(options):
+            for event in changes.events:
+                yield event
 
     async def mark_read(self, messages: MessageSet, read: bool = True) -> None:
         _ignore(await _json(self._native.mark_read(messages._as_native(), read)))
+
+    async def mark_starred(self, messages: MessageSet, starred: bool = True) -> None:
+        await self.set_flag(messages, "\\Flagged", starred)
+
+    async def mark_answered(self, messages: MessageSet, answered: bool = True) -> None:
+        await self.set_flag(messages, "\\Answered", answered)
+
+    async def mark_deleted(self, messages: MessageSet, deleted: bool = True) -> None:
+        await self.set_flag(messages, "\\Deleted", deleted)
+
+    async def mark_draft(self, messages: MessageSet, draft: bool = True) -> None:
+        await self.set_flag(messages, "\\Draft", draft)
 
     async def set_flag(self, messages: MessageSet, flag: str, enabled: bool) -> None:
         _ignore(
@@ -213,13 +356,67 @@ class ImapSession(_AsyncSession):
             await _json(self._native.delete_messages(messages._as_native(), expunge))
         )
 
+    async def expunge(self) -> None:
+        """Permanently remove messages marked deleted in the selected mailbox."""
+        _ignore(await _json(self._native.expunge()))
+
     async def send(self, message: Message) -> SendResult:
-        return _decode(SendResult, await _json(self._native.send(message._as_native())))
+        return _decode(
+            SendResult, await _json(self._native.send_json(_request_json(message)))
+        )
 
     async def send_and_save(self, message: Message) -> SendAndSaveResult:
         return _decode(
             SendAndSaveResult,
-            await _json(self._native.send_and_save(message._as_native())),
+            await _json(self._native.send_and_save_json(_request_json(message))),
+        )
+
+    async def send_reply(self, reply: ReplyMessage) -> SendResult:
+        return _decode(
+            SendResult,
+            await _json(self._native.send_variant("reply", _request_json(reply))),
+        )
+
+    async def send_forward(self, forward: ForwardMessage) -> SendResult:
+        return _decode(
+            SendResult,
+            await _json(self._native.send_variant("forward", _request_json(forward))),
+        )
+
+    async def send_reply_and_save(self, reply: ReplyMessage) -> SendAndSaveResult:
+        return _decode(
+            SendAndSaveResult,
+            await _json(
+                self._native.send_variant("reply_and_save", _request_json(reply))
+            ),
+        )
+
+    async def send_forward_and_save(self, forward: ForwardMessage) -> SendAndSaveResult:
+        return _decode(
+            SendAndSaveResult,
+            await _json(
+                self._native.send_variant("forward_and_save", _request_json(forward))
+            ),
+        )
+
+    async def save_draft(self, message: Message) -> SaveDraftResult:
+        return _decode(
+            SaveDraftResult,
+            await _json(self._native.send_variant("draft", _request_json(message))),
+        )
+
+    async def save_reply_draft(self, reply: ReplyMessage) -> SaveDraftResult:
+        return _decode(
+            SaveDraftResult,
+            await _json(self._native.send_variant("reply_draft", _request_json(reply))),
+        )
+
+    async def save_forward_draft(self, forward: ForwardMessage) -> SaveDraftResult:
+        return _decode(
+            SaveDraftResult,
+            await _json(
+                self._native.send_variant("forward_draft", _request_json(forward))
+            ),
         )
 
     async def create_mailbox(self, mailbox: str) -> None:
@@ -255,13 +452,18 @@ class JmapSession(_AsyncSession):
     async def refresh(self) -> JmapSessionInfo:
         return _decode(JmapSessionInfo, await _json(self._native.refresh()))
 
-    async def list_mailboxes(self) -> tuple[JmapMailbox, ...]:
-        return _decode_many(JmapMailbox, await _json(self._native.list_mailboxes()))
-
-    async def get_mailbox(self, mailbox_id: str) -> JmapMailbox | None:
-        return _decode_optional(
-            JmapMailbox, await _json(self._native.get_mailbox(mailbox_id))
+    async def list_mailboxes(
+        self, query: JmapMailboxQuery | None = None
+    ) -> tuple[JmapMailbox, ...]:
+        payload = (
+            await _json(self._native.list_mailboxes())
+            if query is None
+            else await _json(self._native.list_mailboxes_query(_request_json(query)))
         )
+        return _decode_many(JmapMailbox, payload)
+
+    async def get_mailbox(self, mailbox_id: str) -> JmapMailbox:
+        return _decode(JmapMailbox, await _json(self._native.get_mailbox(mailbox_id)))
 
     async def create_mailbox(
         self, name: str, *, parent_id: str | None = None
@@ -271,8 +473,8 @@ class JmapSession(_AsyncSession):
             await _json(self._native.create_mailbox(name, parent_id)),
         )
 
-    async def rename_mailbox(self, mailbox_id: str, name: str) -> JmapMailbox:
-        return _decode(
+    async def rename_mailbox(self, mailbox_id: str, name: str) -> JmapMailbox | None:
+        return _decode_optional(
             JmapMailbox,
             await _json(self._native.rename_mailbox(mailbox_id, name)),
         )
@@ -282,10 +484,8 @@ class JmapSession(_AsyncSession):
     ) -> None:
         _ignore(await _json(self._native.delete_mailbox(mailbox_id, delete_emails)))
 
-    async def get_email(self, email_id: str) -> JmapEmail | None:
-        return _decode_optional(
-            JmapEmail, await _json(self._native.get_email(email_id))
-        )
+    async def get_email(self, email_id: str) -> JmapEmail:
+        return _decode(JmapEmail, await _json(self._native.get_email(email_id)))
 
     async def query_emails(
         self, query: JmapEmailQuery | None = None
@@ -293,19 +493,42 @@ class JmapSession(_AsyncSession):
         query = query or JmapEmailQuery()
         return _decode(
             JmapQueryResult,
-            await _json(self._native.query_emails(query._as_native())),
+            await _json(self._native.query_emails_json(_request_json(query))),
+        )
+
+    async def import_email(self, request: JmapEmailImport) -> JmapEmail:
+        """Import a complete RFC 5322 message into JMAP."""
+        return _decode(
+            JmapEmail,
+            await _json(self._native.import_email(_request_json(request))),
         )
 
     async def set_email_keyword(
         self, email_id: str, keyword: str, enabled: bool
-    ) -> None:
-        _ignore(await _json(self._native.set_email_keyword(email_id, keyword, enabled)))
+    ) -> JmapEmail | None:
+        return _decode_optional(
+            JmapEmail,
+            await _json(self._native.set_email_keyword(email_id, keyword, enabled)),
+        )
+
+    async def set_email_keywords(
+        self, email_id: str, keywords: tuple[str, ...]
+    ) -> JmapEmail | None:
+        return _decode_optional(
+            JmapEmail,
+            await _json(
+                self._native.set_email_keywords(
+                    email_id, _request_json({"keywords": keywords})
+                )
+            ),
+        )
 
     async def set_email_mailboxes(
         self, email_id: str, mailbox_ids: tuple[str, ...]
-    ) -> None:
-        _ignore(
-            await _json(self._native.set_email_mailboxes(email_id, list(mailbox_ids)))
+    ) -> JmapEmail | None:
+        return _decode_optional(
+            JmapEmail,
+            await _json(self._native.set_email_mailboxes(email_id, list(mailbox_ids))),
         )
 
     async def destroy_email(self, email_id: str) -> None:

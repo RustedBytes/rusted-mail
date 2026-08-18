@@ -63,6 +63,11 @@ fn encode<T: Serialize>(value: &T) -> PyResult<String> {
     })
 }
 
+fn encode_request<T: Serialize>(value: &T) -> Result<String, Error> {
+    serde_json::to_string(value)
+        .map_err(|error| Error::Internal(format!("failed to encode Python request: {error}")))
+}
+
 fn future_json<T, F>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
 where
     T: Serialize + Send + 'static,
@@ -72,6 +77,13 @@ where
         let value = future.await.map_err(py_error)?;
         encode(&value)
     })
+}
+
+fn future_encoded<F>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = Result<String, Error>> + Send + 'static,
+{
+    pyo3_async_runtimes::tokio::future_into_py(py, async move { future.await.map_err(py_error) })
 }
 
 #[pyclass(name = "Credentials", frozen, skip_from_py_object)]
@@ -472,6 +484,18 @@ impl PyMailEngine {
         })
     }
 
+    fn check_smtp_connection<'py>(
+        &self,
+        py: Python<'py>,
+        account: PyRef<'_, PyAccountConfig>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let account = account.inner.clone();
+        future_json(py, async move {
+            let request = encode_request(&account)?;
+            rusted_mail::session::check_smtp_connection(request).await
+        })
+    }
+
     fn connect_jmap<'py>(
         &self,
         py: Python<'py>,
@@ -612,6 +636,24 @@ impl PyImapSession {
         )
     }
 
+    fn fetch_body_json<'py>(
+        &self,
+        py: Python<'py>,
+        uid: u32,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    rusted_mail::session::fetch_message_body(id, uid, request_json).await
+                })
+            }),
+        )
+    }
+
     fn fetch_attachment<'py>(
         &self,
         py: Python<'py>,
@@ -629,6 +671,25 @@ impl PyImapSession {
         )
     }
 
+    fn fetch_attachment_json<'py>(
+        &self,
+        py: Python<'py>,
+        uid: u32,
+        index: usize,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    rusted_mail::session::fetch_attachment(id, uid, index, request_json).await
+                })
+            }),
+        )
+    }
+
     fn search<'py>(
         &self,
         py: Python<'py>,
@@ -639,6 +700,23 @@ impl PyImapSession {
         future_json(
             py,
             with_imap(state, move |session| Box::pin(session.search(options))),
+        )
+    }
+
+    fn search_json<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(
+                    async move { rusted_mail::session::search_messages(id, request_json).await },
+                )
+            }),
         )
     }
 
@@ -782,6 +860,17 @@ impl PyImapSession {
         )
     }
 
+    fn send_json<'py>(&self, py: Python<'py>, request_json: String) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::send_mail(id, request_json).await })
+            }),
+        )
+    }
+
     fn send_and_save<'py>(
         &self,
         py: Python<'py>,
@@ -793,6 +882,21 @@ impl PyImapSession {
             py,
             with_imap(state, move |session| {
                 Box::pin(session.send_and_save(message))
+            }),
+        )
+    }
+
+    fn send_and_save_json<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::send_and_save(id, request_json).await })
             }),
         )
     }
@@ -843,6 +947,170 @@ impl PyImapSession {
             py,
             with_imap(state, move |session| {
                 Box::pin(session.set_subscribed(mailbox, subscribed))
+            }),
+        )
+    }
+
+    fn namespace<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::namespace(id).await })
+            }),
+        )
+    }
+
+    fn mailbox_quota<'py>(&self, py: Python<'py>, mailbox: String) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::mailbox_quota(id, mailbox).await })
+            }),
+        )
+    }
+
+    fn sync_mailbox<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::sync_mailbox(id, request_json).await })
+            }),
+        )
+    }
+
+    fn fetch_attachment_chunk<'py>(
+        &self,
+        py: Python<'py>,
+        uid: u32,
+        index: usize,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    rusted_mail::session::fetch_attachment_chunk(id, uid, index, request_json).await
+                })
+            }),
+        )
+    }
+
+    fn sorted_search<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    rusted_mail::session::sorted_search_messages(id, request_json).await
+                })
+            }),
+        )
+    }
+
+    fn thread<'py>(&self, py: Python<'py>, request_json: String) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(
+                    async move { rusted_mail::session::thread_messages(id, request_json).await },
+                )
+            }),
+        )
+    }
+
+    fn wait_for_mailbox_changes<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    rusted_mail::session::wait_for_mailbox_changes(id, request_json).await
+                })
+            }),
+        )
+    }
+
+    fn expunge<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_imap(state, |session| {
+                let id = session.id();
+                Box::pin(async move { rusted_mail::session::expunge_mailbox(id).await })
+            }),
+        )
+    }
+
+    fn send_variant<'py>(
+        &self,
+        py: Python<'py>,
+        operation: &str,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let operation = operation.to_string();
+        let state = self.state.clone();
+        future_encoded(
+            py,
+            with_imap(state, move |session| {
+                let id = session.id();
+                Box::pin(async move {
+                    match operation.as_str() {
+                        "reply" => rusted_mail::session::send_reply(id, request_json)
+                            .await
+                            .and_then(|value| encode_request(&value)),
+                        "forward" => rusted_mail::session::send_forward(id, request_json)
+                            .await
+                            .and_then(|value| encode_request(&value)),
+                        "reply_and_save" => {
+                            rusted_mail::session::send_reply_and_save(id, request_json)
+                                .await
+                                .and_then(|value| encode_request(&value))
+                        }
+                        "forward_and_save" => {
+                            rusted_mail::session::send_forward_and_save(id, request_json)
+                                .await
+                                .and_then(|value| encode_request(&value))
+                        }
+                        "draft" => rusted_mail::session::save_draft(id, request_json)
+                            .await
+                            .and_then(|value| encode_request(&value)),
+                        "reply_draft" => rusted_mail::session::save_reply_draft(id, request_json)
+                            .await
+                            .and_then(|value| encode_request(&value)),
+                        "forward_draft" => {
+                            rusted_mail::session::save_forward_draft(id, request_json)
+                                .await
+                                .and_then(|value| encode_request(&value))
+                        }
+                        _ => Err(Error::InvalidRequest(format!(
+                            "unsupported send operation: {operation}"
+                        ))),
+                    }
+                })
             }),
         )
     }
@@ -921,6 +1189,23 @@ impl PyJmapSession {
         )
     }
 
+    fn list_mailboxes_query<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_jmap(state, move |session| {
+                let id = session.id();
+                Box::pin(
+                    async move { rusted_mail::jmap::jmap_list_mailboxes(id, request_json).await },
+                )
+            }),
+        )
+    }
+
     fn get_mailbox<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
         let state = self.state.clone();
         future_json(
@@ -984,6 +1269,23 @@ impl PyJmapSession {
         )
     }
 
+    fn import_email<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_jmap(state, move |session| {
+                let id = session.id();
+                Box::pin(
+                    async move { rusted_mail::jmap::jmap_import_email(id, request_json).await },
+                )
+            }),
+        )
+    }
+
     fn query_emails<'py>(
         &self,
         py: Python<'py>,
@@ -994,6 +1296,23 @@ impl PyJmapSession {
         future_json(
             py,
             with_jmap(state, move |session| Box::pin(session.query_emails(query))),
+        )
+    }
+
+    fn query_emails_json<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_jmap(state, move |session| {
+                let id = session.id();
+                Box::pin(
+                    async move { rusted_mail::jmap::jmap_query_emails(id, request_json).await },
+                )
+            }),
         )
     }
 
@@ -1024,6 +1343,24 @@ impl PyJmapSession {
             py,
             with_jmap(state, move |session| {
                 Box::pin(session.set_email_mailboxes(id, mailbox_ids))
+            }),
+        )
+    }
+
+    fn set_email_keywords<'py>(
+        &self,
+        py: Python<'py>,
+        id: String,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_jmap(state, move |session| {
+                let session_id = session.id();
+                Box::pin(async move {
+                    rusted_mail::jmap::jmap_set_email_keywords(session_id, id, request_json).await
+                })
             }),
         )
     }

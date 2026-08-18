@@ -4,6 +4,16 @@ Typed, asynchronous Python bindings for the Rusted Mail protocol engine. The
 package exposes provider discovery, IMAP/SMTP sessions, and JMAP through native
 `asyncio` awaitables. It supports Python 3.10 and newer with a stable ABI wheel.
 
+The portable protocol surface now includes:
+
+- rich IMAP search, server-side sort and threading;
+- namespace, quota, incremental mailbox sync, bounded IDLE watches, and expunge;
+- complete or chunked attachment downloads;
+- SMTP connectivity checks, replies, forwards, sent-folder persistence, and drafts;
+- S/MIME and OpenPGP verification, decryption, signing, and encryption controls;
+- JMAP mailbox filters, expanded email queries and sorting, raw-message import,
+  and bulk keyword updates.
+
 > **Status:** pre-1.0. The API is ready for evaluation, but may evolve before a
 > stable release. Storage, offline queues, Turso, and callback-manager APIs are
 > intentionally not part of this package yet.
@@ -67,6 +77,11 @@ async def main() -> None:
             )
         )
 
+        # Stream large decoded attachments without retaining the whole file.
+        if messages and messages[0].uid is not None:
+            async for chunk in mail.stream_attachment_chunks(messages[0].uid, 0):
+                print(len(chunk.content))
+
 
 asyncio.run(main())
 ```
@@ -78,7 +93,14 @@ Cancelling a Python task cancels the Rust future as well.
 ## JMAP
 
 ```python
-from rusted_mail import JmapAccountConfig, MailEngine, OAuthCredentials
+from rusted_mail import (
+    JmapAccountConfig,
+    JmapEmailImport,
+    JmapEmailQuery,
+    JmapEmailSort,
+    MailEngine,
+    OAuthCredentials,
+)
 
 account = JmapAccountConfig(
     url="https://api.example.com/.well-known/jmap",
@@ -88,8 +110,18 @@ account = JmapAccountConfig(
 engine = MailEngine()
 async with await engine.connect_jmap(account) as jmap:
     mailboxes = await jmap.list_mailboxes()
-    result = await jmap.query_emails()
+    result = await jmap.query_emails(
+        JmapEmailQuery(text="invoice", sort=(JmapEmailSort.RECEIVED_AT,))
+    )
+    imported = await jmap.import_email(
+        JmapEmailImport.from_bytes(raw_message, (mailboxes[0].id,))
+    )
 ```
+
+Kotlin-only Android lifecycle constructs such as `Flow`, `MailManager`, Android
+CA-store import, and callback adapters are intentionally not mirrored. Python
+uses async iterators, async context managers, and explicit account/session
+objects for the equivalent portable workflows.
 
 ## Errors
 

@@ -113,7 +113,7 @@ class FetchOptions:
 
     uid_set: str = "1:*"
     mailbox: str = "INBOX"
-    limit: int = 100
+    limit: int = 50
     include_preview: bool = True
 
     def _as_native(self) -> Any:
@@ -124,6 +124,42 @@ class FetchOptions:
         )
 
 
+class CryptoKeyFormat(str, Enum):
+    """Encoding used for supplied certificate or key material."""
+
+    PEM = "PEM"
+    DER_BASE64 = "DER_BASE64"
+    ARMORED = "ARMORED"
+
+
+@dataclass(frozen=True, slots=True)
+class CryptoKeyMaterial:
+    """Certificate or key material supplied to a crypto operation."""
+
+    format: CryptoKeyFormat
+    value: str = field(repr=False)
+    passphrase: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CryptoVerificationOptions:
+    """Signature verification keys and enforcement policy."""
+
+    materials: tuple[CryptoKeyMaterial, ...] = ()
+    trusted_signer_ids: tuple[str, ...] = ()
+    rejected_signer_ids: tuple[str, ...] = ()
+    require_signed: bool = False
+    require_valid_signature: bool = False
+    require_trusted_signer: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CryptoDecryptionOptions:
+    """Private key material available while parsing a message."""
+
+    materials: tuple[CryptoKeyMaterial, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class BodyOptions:
     """Options for fetching a parsed IMAP message body."""
@@ -131,6 +167,8 @@ class BodyOptions:
     mailbox: str = "INBOX"
     mark_seen: bool = False
     include_raw: bool = False
+    crypto_verification: CryptoVerificationOptions | None = None
+    crypto_decryption: CryptoDecryptionOptions | None = None
 
     def _as_native(self) -> Any:
         return _native_value(
@@ -149,6 +187,20 @@ class SearchOptions:
     subject: str | None = None
     text: str | None = None
     seen: bool | None = None
+    body: str | None = None
+    flagged: bool | None = None
+    deleted: bool | None = None
+    answered: bool | None = None
+    since: str | None = None
+    before: str | None = None
+    on: str | None = None
+    sent_since: str | None = None
+    sent_before: str | None = None
+    sent_on: str | None = None
+    larger: int | None = None
+    smaller: int | None = None
+    keywords: tuple[str, ...] = ()
+    unkeywords: tuple[str, ...] = ()
 
     def _as_native(self) -> Any:
         return _native_value(
@@ -162,6 +214,75 @@ class SearchOptions:
                 self.seen,
             )
         )
+
+
+class SortCriterion(str, Enum):
+    """IMAP SORT criterion."""
+
+    ARRIVAL = "ARRIVAL"
+    CC = "CC"
+    DATE = "DATE"
+    FROM = "FROM"
+    SIZE = "SIZE"
+    SUBJECT = "SUBJECT"
+    TO = "TO"
+
+
+class ThreadAlgorithm(str, Enum):
+    """IMAP THREAD algorithm."""
+
+    ORDERED_SUBJECT = "ORDERED_SUBJECT"
+    REFERENCES = "REFERENCES"
+    REFS = "REFS"
+
+
+@dataclass(frozen=True, slots=True)
+class SortOptions:
+    """Structured IMAP search plus server-side sort settings."""
+
+    search: SearchOptions = field(default_factory=SearchOptions)
+    criteria: tuple[SortCriterion, ...] = (SortCriterion.DATE,)
+    reverse: bool = False
+    charset: str = "UTF-8"
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadOptions:
+    """Structured IMAP search plus server-side threading settings."""
+
+    search: SearchOptions = field(default_factory=SearchOptions)
+    algorithm: ThreadAlgorithm = ThreadAlgorithm.REFERENCES
+    charset: str = "UTF-8"
+
+
+@dataclass(frozen=True, slots=True)
+class SyncOptions:
+    """Known mailbox state used for incremental synchronization."""
+
+    mailbox: str = "INBOX"
+    known_uid_validity: int | None = None
+    last_uid: int | None = None
+    last_mod_seq: int | None = None
+    known_uid_set: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentChunkOptions:
+    """One decoded-byte range of an attachment."""
+
+    mailbox: str = "INBOX"
+    mark_seen: bool = False
+    offset: int = 0
+    length: int = 256 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class IdleOptions:
+    """Bounds for one IMAP IDLE wait."""
+
+    mailbox: str = "INBOX"
+    timeout_ms: int = 60_000
+    max_events: int = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,7 +305,15 @@ class JmapEmailQuery:
     from_: str | None = None
     to: str | None = None
     subject: str | None = None
+    body: str | None = None
+    has_keyword: str | None = None
+    not_keyword: str | None = None
     has_attachment: bool | None = None
+    after: int | None = None
+    before: int | None = None
+    min_size: int | None = None
+    max_size: int | None = None
+    sort: tuple[JmapEmailSort, ...] = ()
 
     def _as_native(self) -> Any:
         return _native_value(
@@ -196,6 +325,55 @@ class JmapEmailQuery:
                 self.subject,
                 self.has_attachment,
             )
+        )
+
+
+class JmapEmailSort(str, Enum):
+    """Server-side ordering for JMAP email queries."""
+
+    RECEIVED_AT = "RECEIVED_AT"
+    SENT_AT = "SENT_AT"
+    FROM = "FROM"
+    TO = "TO"
+    SUBJECT = "SUBJECT"
+    SIZE = "SIZE"
+
+
+@dataclass(frozen=True, slots=True)
+class JmapMailboxQuery:
+    """Filters for listing JMAP mailboxes."""
+
+    role: str | None = None
+    name: str | None = None
+    parent_id: str | None = None
+    is_subscribed: bool | None = None
+    sort_by_name: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class JmapEmailImport:
+    """A Base64-encoded RFC 5322 message to import into JMAP."""
+
+    raw_base64: str = field(repr=False)
+    mailbox_ids: tuple[str, ...]
+    keywords: tuple[str, ...] = ()
+    received_at: int | None = None
+
+    @classmethod
+    def from_bytes(
+        cls,
+        raw: bytes,
+        mailbox_ids: tuple[str, ...],
+        *,
+        keywords: tuple[str, ...] = (),
+        received_at: int | None = None,
+    ) -> JmapEmailImport:
+        """Create an import request from raw RFC 5322 bytes."""
+        return cls(
+            base64.b64encode(raw).decode("ascii"),
+            mailbox_ids,
+            keywords,
+            received_at,
         )
 
 
@@ -255,6 +433,56 @@ class Attachment:
 
 
 @dataclass(frozen=True, slots=True)
+class HeaderEntry:
+    """Additional outbound message header."""
+
+    name: str
+    value: str
+
+
+class MessagePriority(str, Enum):
+    """Outbound message priority."""
+
+    HIGH = "HIGH"
+    NORMAL = "NORMAL"
+    LOW = "LOW"
+
+
+class OutboundCryptoMode(str, Enum):
+    """Requested outbound cryptographic operation."""
+
+    SIGN = "SIGN"
+    ENCRYPT = "ENCRYPT"
+    SIGN_AND_ENCRYPT = "SIGN_AND_ENCRYPT"
+
+
+@dataclass(frozen=True, slots=True)
+class CryptoRecipient:
+    """Encryption material for one outbound recipient."""
+
+    material: CryptoKeyMaterial
+
+
+@dataclass(frozen=True, slots=True)
+class CryptoSigner:
+    """Signing material for an outbound message."""
+
+    private_material: CryptoKeyMaterial
+    public_material: CryptoKeyMaterial | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutboundCrypto:
+    """S/MIME or OpenPGP controls for an outbound message."""
+
+    protocol: CryptoProtocol
+    mode: OutboundCryptoMode
+    signer: CryptoSigner | None = None
+    recipients: tuple[CryptoRecipient, ...] = ()
+    detached_signature: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     """A typed outgoing email message."""
 
@@ -267,6 +495,12 @@ class Message:
     bcc: tuple[str, ...] = ()
     reply_to: tuple[str, ...] = ()
     attachments: tuple[Attachment, ...] = ()
+    message_id: str | None = None
+    in_reply_to: str | None = None
+    references: tuple[str, ...] = ()
+    priority: MessagePriority | None = None
+    headers: tuple[HeaderEntry, ...] = ()
+    crypto: OutboundCrypto | None = None
 
     def _as_native(self) -> Any:
         return _native_value(
@@ -282,6 +516,46 @@ class Message:
                 [attachment._as_native() for attachment in self.attachments],
             )
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyMessage:
+    """An SMTP reply with derived threading headers."""
+
+    original_message_id: str
+    to: tuple[str, ...]
+    subject: str
+    original_references: tuple[str, ...] = ()
+    text: str | None = None
+    html: str | None = None
+    from_: str | None = None
+    cc: tuple[str, ...] = ()
+    bcc: tuple[str, ...] = ()
+    reply_to: tuple[str, ...] = ()
+    message_id: str | None = None
+    priority: MessagePriority | None = None
+    headers: tuple[HeaderEntry, ...] = ()
+    attachments: tuple[Attachment, ...] = ()
+    crypto: OutboundCrypto | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardMessage:
+    """An SMTP forward with a derived forwarded subject."""
+
+    original_subject: str
+    to: tuple[str, ...]
+    text: str | None = None
+    html: str | None = None
+    from_: str | None = None
+    cc: tuple[str, ...] = ()
+    bcc: tuple[str, ...] = ()
+    reply_to: tuple[str, ...] = ()
+    message_id: str | None = None
+    priority: MessagePriority | None = None
+    headers: tuple[HeaderEntry, ...] = ()
+    attachments: tuple[Attachment, ...] = ()
+    crypto: OutboundCrypto | None = None
 
 
 class ProviderDiscoverySource(str, Enum):
@@ -399,6 +673,58 @@ class MailboxStats:
 
 
 @dataclass(frozen=True, slots=True)
+class QuotaResource:
+    """One IMAP QUOTA resource usage and limit."""
+
+    root: str
+    name: str
+    usage: int
+    limit: int
+
+
+@dataclass(frozen=True, slots=True)
+class MailboxQuota:
+    """IMAP quota roots and resource limits for a mailbox."""
+
+    mailbox: str
+    roots: tuple[str, ...]
+    resources: tuple[QuotaResource, ...]
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class NamespaceEntry:
+    """One IMAP namespace prefix and hierarchy delimiter."""
+
+    prefix: str
+    delimiter: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ImapNamespace:
+    """Personal, other-user, and shared IMAP namespaces."""
+
+    personal: tuple[NamespaceEntry, ...]
+    other_users: tuple[NamespaceEntry, ...]
+    shared: tuple[NamespaceEntry, ...]
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class SyncResult:
+    """Incremental IMAP synchronization result."""
+
+    mailbox: str
+    uid_validity: int | None
+    uid_next: int | None
+    highest_mod_seq: int | None
+    requires_full_resync: bool
+    new_uids: tuple[int, ...]
+    changed_uids: tuple[int, ...]
+    vanished_uids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ImapCapabilities:
     """Typed feature flags advertised by an IMAP server."""
 
@@ -477,6 +803,63 @@ class AttachmentData:
     def content(self) -> bytes:
         """Decode and return the attachment content."""
         return base64.b64decode(self.base64, validate=True)
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentChunk:
+    """One independently decodable attachment chunk."""
+
+    uid: int
+    index: int
+    filename: str | None
+    content_type: str | None
+    content_id: str | None
+    size: int
+    inline: bool
+    offset: int
+    length: int
+    eof: bool
+    base64: str
+
+    @property
+    def content(self) -> bytes:
+        """Decode and return this chunk's bytes."""
+        return base64.b64decode(self.base64, validate=True)
+
+
+@dataclass(frozen=True, slots=True)
+class MessageThread:
+    """One node in an IMAP THREAD result."""
+
+    uid: int
+    children: tuple[MessageThread, ...]
+
+
+class MailboxChangeKind(str, Enum):
+    """Kind of untagged IMAP mailbox change."""
+
+    EXISTS = "EXISTS"
+    EXPUNGE = "EXPUNGE"
+    FETCH = "FETCH"
+    RECENT = "RECENT"
+    OTHER = "OTHER"
+
+
+@dataclass(frozen=True, slots=True)
+class MailboxChangeEvent:
+    """One untagged IMAP mailbox event."""
+
+    kind: MailboxChangeKind
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class MailboxChanges:
+    """Events collected by one bounded IMAP IDLE wait."""
+
+    mailbox: str
+    timed_out: bool
+    events: tuple[MailboxChangeEvent, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,6 +943,15 @@ class SendAndSaveResult:
     sent_mailbox: str
     appended: bool
     append_response: str
+
+
+@dataclass(frozen=True, slots=True)
+class SaveDraftResult:
+    """Result of appending a message to the Drafts mailbox."""
+
+    mailbox: str
+    appended: bool
+    response: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,6 +1085,55 @@ def _wire_name(name: str) -> str:
         return name[:-1]
     head, *tail = name.split("_")
     return head + "".join(part.capitalize() for part in tail)
+
+
+def _to_wire(value: Any) -> Any:
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple | list):
+        sequence = cast(tuple[Any, ...] | list[Any], value)
+        return [_to_wire(item) for item in sequence]
+    if isinstance(value, dict):
+        mapping = cast(dict[Any, Any], value)
+        return {str(key): _to_wire(item) for key, item in mapping.items()}
+    if isinstance(value, Attachment):
+        content = value.content
+        return {
+            "filename": value.filename,
+            "contentType": value.content_type,
+            "contentId": value.content_id,
+            "inline": value.content_id is not None,
+            "base64": (
+                None if content is None else base64.b64encode(content).decode("ascii")
+            ),
+            "path": None if value.path is None else str(value.path),
+        }
+    if isinstance(value, SortOptions):
+        result = cast(dict[str, Any], _to_wire(value.search))
+        result.update(
+            criteria=_to_wire(value.criteria),
+            reverse=value.reverse,
+            charset=value.charset,
+        )
+        return result
+    if isinstance(value, ThreadOptions):
+        result = cast(dict[str, Any], _to_wire(value.search))
+        result.update(algorithm=value.algorithm.value, charset=value.charset)
+        return result
+    if is_dataclass(value):
+        return {
+            _wire_name(item.name): _to_wire(getattr(value, item.name))
+            for item in fields(value)
+        }
+    raise TypeError(f"unsupported request value: {type(value).__name__}")
+
+
+def _request_json(value: Any) -> str:
+    return json.dumps(_to_wire(value), separators=(",", ":"))
 
 
 def _convert(annotation: Any, value: Any) -> Any:
