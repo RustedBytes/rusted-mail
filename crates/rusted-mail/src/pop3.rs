@@ -13,7 +13,7 @@ use crate::api::{
     Pop3AccountConfig, Pop3Capabilities, Pop3MailboxStatus, Pop3MessageInfo, Pop3TlsMode,
 };
 use crate::error::Error;
-use crate::internal_imap::tls::default_tls_connector;
+use crate::internal_imap::tls::tls_connector_with_additional_roots;
 use crate::network_security::resolve_runtime_host_socket_addrs;
 
 const MAX_STATUS_LINE_BYTES: usize = 64 * 1024;
@@ -48,9 +48,13 @@ impl Pop3Connection {
                 .await?;
         let timeout = account.server().connection_timeout();
         let max_response_bytes = runtime.effective_max_response_bytes();
+        let trust_anchors = crate::session::decode_custom_trust_anchors(&runtime)
+            .map_err(|error| Error::Crypto(error.to_string()))?;
+        let connector = tls_connector_with_additional_roots(&trust_anchors)
+            .map_err(|error| Error::Crypto(error.to_string()))?;
         let mut last_error = None;
         for addr in addrs {
-            match Self::connect_addr(account, addr, timeout, max_response_bytes).await {
+            match Self::connect_addr(account, addr, timeout, max_response_bytes, &connector).await {
                 Ok(connection) => return Ok(connection),
                 Err(error) => last_error = Some(error),
             }
@@ -65,6 +69,7 @@ impl Pop3Connection {
         addr: SocketAddr,
         timeout: Duration,
         max_response_bytes: usize,
+        connector: &tokio_rustls::TlsConnector,
     ) -> Result<Self, Error> {
         let tcp = with_timeout(timeout, "POP3 TCP connection", TcpStream::connect(addr))
             .await?
@@ -72,7 +77,7 @@ impl Pop3Connection {
         let host = account.server().host();
         let mode = account.server().tls_mode();
         let stream: Pop3Stream = match mode {
-            Pop3TlsMode::Tls => Box::new(connect_tls(host, tcp, timeout).await?),
+            Pop3TlsMode::Tls => Box::new(connect_tls(connector, host, tcp, timeout).await?),
             Pop3TlsMode::StartTls | Pop3TlsMode::PlainText => Box::new(tcp),
         };
         let mut connection = Self {
@@ -86,7 +91,7 @@ impl Pop3Connection {
         if mode == Pop3TlsMode::StartTls {
             connection.command_ok("STLS").await?;
             let plain = connection.reader.into_inner();
-            let tls = connect_tls(host, plain, timeout).await?;
+            let tls = connect_tls(connector, host, plain, timeout).await?;
             connection = Self {
                 reader: BufReader::new(Box::new(tls)),
                 timeout,
@@ -381,6 +386,7 @@ fn parse_u64(value: Option<&str>, name: &str) -> Result<u64, Error> {
 }
 
 async fn connect_tls<S>(
+    connector: &tokio_rustls::TlsConnector,
     host: &str,
     stream: S,
     timeout: Duration,
@@ -388,7 +394,6 @@ async fn connect_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let connector = default_tls_connector().map_err(|error| Error::Crypto(error.to_string()))?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|_| Error::InvalidRequest("invalid POP3 TLS server name".to_string()))?;
     with_timeout(

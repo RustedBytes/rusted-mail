@@ -231,21 +231,43 @@ fn validate_runtime_http_builder(config: &RuntimeConfig) -> Result<(), MailJniEr
         reqwest::Proxy::all(proxy_url.trim())
             .map_err(|error| MailJniError::InvalidRequest(error.to_string()))?;
     }
-    for anchor in &config.security.custom_trust_anchor_der_base64 {
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(anchor.trim())
-            .map_err(|error| {
-                MailJniError::InvalidRequest(format!(
-                    "customTrustAnchorDerBase64 contains invalid base64: {error}"
-                ))
-            })?;
-        reqwest::Certificate::from_der(&der).map_err(|error| {
+    let trust_anchors = decode_custom_trust_anchors(config)?;
+    for der in &trust_anchors {
+        reqwest::Certificate::from_der(der).map_err(|error| {
             MailJniError::InvalidRequest(format!(
                 "customTrustAnchorDerBase64 contains an invalid DER certificate: {error}"
             ))
         })?;
     }
+    if !trust_anchors.is_empty() {
+        crate::internal_imap::tls::tls_connector_with_additional_roots(&trust_anchors).map_err(
+            |error| {
+                MailJniError::InvalidRequest(format!(
+                    "customTrustAnchorDerBase64 contains an invalid DER certificate: {error}"
+                ))
+            },
+        )?;
+    }
     Ok(())
+}
+
+pub(crate) fn decode_custom_trust_anchors(
+    config: &RuntimeConfig,
+) -> Result<Vec<Vec<u8>>, MailJniError> {
+    config
+        .security
+        .custom_trust_anchor_der_base64
+        .iter()
+        .map(|anchor| {
+            base64::engine::general_purpose::STANDARD
+                .decode(anchor.trim())
+                .map_err(|error| {
+                    MailJniError::InvalidRequest(format!(
+                        "customTrustAnchorDerBase64 contains invalid base64: {error}"
+                    ))
+                })
+        })
+        .collect()
 }
 
 fn validate_positive_u64(name: &str, value: Option<u64>) -> Result<(), MailJniError> {

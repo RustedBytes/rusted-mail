@@ -4,6 +4,7 @@ use super::{
     AccountConfig, Duration, Error, ImapSession, JmapAccountConfig, JmapSession, Pop3AccountConfig,
     Pop3Session, ProviderDiscovery, Serialize, duration_ms, invalid, to_json,
 };
+use base64::Engine as _;
 
 /// A configured entry point for protocol sessions and provider discovery.
 ///
@@ -90,6 +91,7 @@ pub struct MailEngineBuilder {
     log_level: Option<String>,
     private_network_allowlist: Vec<String>,
     allowed_ports: Vec<u16>,
+    custom_trust_anchor_der_base64: Vec<String>,
 }
 
 impl MailEngineBuilder {
@@ -128,6 +130,17 @@ impl MailEngineBuilder {
         self
     }
 
+    /// Adds a DER-encoded root certificate trusted by HTTPS, IMAP, SMTP, and
+    /// POP3 TLS connections.
+    ///
+    /// This is useful for private mail infrastructure and deterministic test
+    /// servers. Normal hostname verification remains enabled.
+    pub fn add_trusted_root_certificate_der(mut self, certificate: impl AsRef<[u8]>) -> Self {
+        self.custom_trust_anchor_der_base64
+            .push(base64::engine::general_purpose::STANDARD.encode(certificate.as_ref()));
+        self
+    }
+
     /// Validates and installs the runtime settings.
     ///
     /// # Errors
@@ -159,6 +172,11 @@ impl MailEngineBuilder {
             max_attachment_bytes: self.max_attachment_bytes,
             log_level: self.log_level,
             network,
+            security: (!self.custom_trust_anchor_der_base64.is_empty()).then_some(
+                EngineSecurityConfig {
+                    custom_trust_anchor_der_base64: self.custom_trust_anchor_der_base64,
+                },
+            ),
         };
         crate::session::set_runtime_config(to_json(&config)?).await?;
         Ok(MailEngine::new())
@@ -176,6 +194,8 @@ struct EngineConfig {
     log_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     network: Option<EngineNetworkConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    security: Option<EngineSecurityConfig>,
 }
 
 #[derive(Serialize)]
@@ -185,4 +205,10 @@ struct EngineNetworkConfig {
     private_network_allowlist: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     allowed_ports: Vec<u16>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineSecurityConfig {
+    custom_trust_anchor_der_base64: Vec<String>,
 }

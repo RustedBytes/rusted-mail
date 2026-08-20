@@ -86,3 +86,15 @@ fn pop3_account_builder_validates_password_transport_and_redacts_secret() {
         .build();
     assert!(matches!(invalid_port, Err(Error::InvalidRequest(_))));
 }
+
+#[tokio::test]
+async fn engine_builder_validates_additional_trust_roots() {
+    let error = MailEngine::builder()
+        .add_trusted_root_certificate_der(b"not a DER certificate")
+        .build()
+        .await
+        .expect_err("invalid DER trust roots must be rejected");
+
+    assert!(matches!(error, Error::InvalidRequest(_)));
+    assert!(error.to_string().contains("invalid DER certificate"));
+}

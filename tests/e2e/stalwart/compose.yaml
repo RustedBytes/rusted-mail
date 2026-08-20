@@ -1,0 +1,34 @@
+name: rusted-mail-stalwart-e2e
+
+services:
+  stalwart:
+    image: stalwartlabs/stalwart:v0.16.16
+    environment:
+      STALWART_PUBLIC_URL: "https://${STALWART_HOST:-localhost}:${STALWART_HTTPS_PORT:-14443}"
+      STALWART_RECOVERY_ADMIN: "${STALWART_ADMIN_USER:-admin}:${STALWART_ADMIN_PASSWORD:-rusted-mail-admin}"
+      STALWART_RECOVERY_MODE_LOG_LEVEL: warn
+    ports:
+      - "${STALWART_SMTP_PORT:-12465}:465"
+      - "${STALWART_IMAP_PORT:-1993}:993"
+      - "${STALWART_POP3_PORT:-1995}:995"
+      - "${STALWART_HTTPS_PORT:-14443}:443"
+      - "${STALWART_ADMIN_PORT:-18080}:8080"
+    volumes:
+      - stalwart-config:/etc/stalwart
+      - stalwart-data:/var/lib/stalwart
+      - stalwart-logs:/var/log/stalwart
+
+  cli:
+    image: stalwartlabs/cli:1.0.12
+    profiles: ["tools"]
+    environment:
+      STALWART_URL: http://stalwart:8080
+      STALWART_USER: "${STALWART_ADMIN_USER:-admin}"
+      STALWART_PASSWORD: "${STALWART_ADMIN_PASSWORD:-rusted-mail-admin}"
+    depends_on:
+      - stalwart
+
+volumes:
+  stalwart-config:
+  stalwart-data:
+  stalwart-logs:

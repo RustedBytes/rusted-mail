@@ -223,7 +223,7 @@ impl ClientBuilder {
         let trusted_hosts = Arc::new(self.trusted_hosts);
 
         let trusted_hosts_ = trusted_hosts.clone();
-        let session_url = format!("{url}/.well-known/jmap");
+        let session_url = format!("{}/.well-known/jmap", url.trim_end_matches('/'));
         let http_client_builder_customizer = self.http_client_builder_customizer.clone();
         let session: Session = serde_json::from_slice(
             &Client::handle_error(

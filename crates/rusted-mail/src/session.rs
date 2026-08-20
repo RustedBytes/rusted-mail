@@ -17,7 +17,9 @@ use imap_rs::client::{
     session::FetchResult,
 };
 use imap_rs::credentials::{OAuthToken, Password};
-use imap_rs::tls::{default_tls_connector, handshake_with_connector, starttls_with_connector};
+use imap_rs::tls::{
+    handshake_with_connector, starttls_with_connector, tls_connector_with_additional_roots,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -131,6 +133,7 @@ mod sync;
 
 use actions::resolve_special_folder;
 pub use actions::*;
+pub(crate) use config::decode_custom_trust_anchors;
 pub use config::{runtime_config, set_runtime_config};
 use connection::connect_imap;
 pub use fetch::*;
@@ -217,6 +220,7 @@ pub async fn check_smtp_connection(account_json: String) -> Result<Value, MailJn
             &config.sending.allowed_smtp_auth_mechanisms,
             &addrs,
             timeout,
+            &decode_custom_trust_anchors(&config).map_err(SmtpSendError::InvalidRequest)?,
         )
         .await
     })

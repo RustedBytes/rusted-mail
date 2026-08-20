@@ -69,9 +69,14 @@ session.close().await?;
 ```
 
 `Pop3ServerConfig::start_tls` upgrades with STLS. The explicit
-`plain_text` constructor is intended only for trusted local services such as
-Inbucket. Private/local endpoints and nonstandard ports also require exact
-opt-in with `MailEngine::builder().allow_private_network_target(...).allow_port(...)`.
+`plain_text` constructor is intended only for trusted, isolated test fixtures.
+Private/local endpoints and nonstandard ports also require exact opt-in with
+`MailEngine::builder().allow_private_network_target(...).allow_port(...)`.
+
+Private certificate authorities can be added without disabling hostname
+verification by calling
+`MailEngine::builder().add_trusted_root_certificate_der(...)`. The added root
+is used consistently by JMAP HTTPS, IMAP TLS, SMTP TLS, and POP3 TLS.
 
 ## Features
 

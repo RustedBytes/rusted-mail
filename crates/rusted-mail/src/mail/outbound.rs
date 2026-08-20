@@ -5,8 +5,8 @@ use super::{
     Duration, ForwardRequest, HeaderEntry, HeaderName, HeaderValue, LettreAttachment,
     MailAttachment, MailJniError, Mailbox, Mechanism, Message, MessageBuilder, MessageCryptoStatus,
     MessagePriority, MultiPart, ReplyRequest, SendAndSaveComposition, SendRequest, ServerConfig,
-    SinglePart, SmtpAuthMechanism, SmtpCredentials, SmtpResponse, SmtpSendError, SocketAddr,
-    TlsMode, TlsParameters, attachment_content_bytes, debug, protect_outbound, warn,
+    SinglePart, SmtpAuthMechanism, SmtpCertificate, SmtpCredentials, SmtpResponse, SmtpSendError,
+    SocketAddr, TlsMode, TlsParameters, attachment_content_bytes, debug, protect_outbound, warn,
 };
 
 #[cfg(test)]
@@ -454,10 +454,12 @@ pub(crate) async fn send_smtp_over_vetted_addrs(
     addrs: &[SocketAddr],
     composed: &ComposedOutboundMessage,
     timeout: Duration,
+    trust_anchors: &[Vec<u8>],
 ) -> Result<SmtpResponse, SmtpSendError> {
     let (credentials, mechanisms) = smtp_auth_for_account(account, allowed_mechanisms)
         .map_err(SmtpSendError::InvalidRequest)?;
-    let mut connection = connect_smtp_over_vetted_addrs(smtp, addrs, timeout).await?;
+    let mut connection =
+        connect_smtp_over_vetted_addrs(smtp, addrs, timeout, trust_anchors).await?;
     connection.auth(&mechanisms, &credentials).await?;
     match connection.send(&composed.envelope, &composed.raw).await {
         Ok(response) => {
@@ -479,10 +481,12 @@ pub(crate) async fn check_smtp_over_vetted_addrs(
     allowed_mechanisms: &[SmtpAuthMechanism],
     addrs: &[SocketAddr],
     timeout: Duration,
+    trust_anchors: &[Vec<u8>],
 ) -> Result<(), SmtpSendError> {
     let (credentials, mechanisms) = smtp_auth_for_account(account, allowed_mechanisms)
         .map_err(SmtpSendError::InvalidRequest)?;
-    let mut connection = connect_smtp_over_vetted_addrs(smtp, addrs, timeout).await?;
+    let mut connection =
+        connect_smtp_over_vetted_addrs(smtp, addrs, timeout, trust_anchors).await?;
     match connection.auth(&mechanisms, &credentials).await {
         Ok(_) => {
             if let Err(error) = connection.quit().await {
@@ -501,6 +505,7 @@ async fn connect_smtp_over_vetted_addrs(
     smtp: &ServerConfig,
     addrs: &[SocketAddr],
     timeout: Duration,
+    trust_anchors: &[Vec<u8>],
 ) -> Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
     let hello_name = ClientId::default();
     debug!(
@@ -510,24 +515,21 @@ async fn connect_smtp_over_vetted_addrs(
         timeout_ms = timeout.as_millis(),
         "connecting SMTP"
     );
+    let mut tls = TlsParameters::builder(smtp.host.clone());
+    for certificate in trust_anchors {
+        tls = tls.add_root_certificate(SmtpCertificate::from_der(certificate.clone())?);
+    }
+    let tls = tls.build()?;
     match smtp.tls {
         TlsMode::Tls => {
-            AsyncSmtpConnection::connect_tokio1(
-                addrs,
-                Some(timeout),
-                &hello_name,
-                Some(TlsParameters::new(smtp.host.clone())?),
-                None,
-            )
-            .await
+            AsyncSmtpConnection::connect_tokio1(addrs, Some(timeout), &hello_name, Some(tls), None)
+                .await
         }
         TlsMode::StartTls => {
             let mut connection =
                 AsyncSmtpConnection::connect_tokio1(addrs, Some(timeout), &hello_name, None, None)
                     .await?;
-            connection
-                .starttls(TlsParameters::new(smtp.host.clone())?, &hello_name)
-                .await?;
+            connection.starttls(tls, &hello_name).await?;
             Ok(connection)
         }
     }

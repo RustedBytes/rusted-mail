@@ -3,9 +3,9 @@
 use super::{
     AccountConfig, AuthSession, ClientError, Credential, Duration, MailJniError, OAuthToken,
     Password, Session, SocketAddr, TcpStream, Tls, TlsMode, Unauthenticated, debug,
-    default_tls_connector, handshake_with_connector, imap_rs, info, map_imap_error,
+    decode_custom_trust_anchors, handshake_with_connector, imap_rs, info, map_imap_error,
     refresh_oauth_access_token, resolve_runtime_host_socket_addrs, runtime_config,
-    starttls_with_connector, warn, xoauth2_initial_response,
+    starttls_with_connector, tls_connector_with_additional_roots, warn, xoauth2_initial_response,
 };
 
 pub(super) async fn connect_imap(account: &mut AccountConfig) -> Result<AuthSession, MailJniError> {
@@ -135,6 +135,8 @@ async fn connect_unauthenticated(
         &config,
     )
     .await?;
+    let trust_anchors = decode_custom_trust_anchors(&config)?;
+    let connector = tls_connector_with_additional_roots(&trust_anchors).map_err(map_imap_error)?;
     info!(
         imap_host = %account.imap.host,
         imap_port = account.imap.port,
@@ -142,7 +144,7 @@ async fn connect_unauthenticated(
         timeout_ms = timeout.as_millis(),
         "opening IMAP session"
     );
-    connect_unauthenticated_to_vetted_addrs(account, addrs, timeout)
+    connect_unauthenticated_to_vetted_addrs(account, addrs, timeout, connector)
         .await
         .map_err(map_imap_error)
 }
@@ -151,6 +153,7 @@ async fn connect_unauthenticated_to_vetted_addrs(
     account: &AccountConfig,
     addrs: Vec<SocketAddr>,
     timeout: Duration,
+    connector: tokio_rustls::TlsConnector,
 ) -> Result<Session<Unauthenticated, Tls>, ClientError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_error = None;
@@ -169,7 +172,6 @@ async fn connect_unauthenticated_to_vetted_addrs(
         );
         match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
-                let connector = default_tls_connector()?;
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     return Err(ClientError::Timeout);
@@ -183,12 +185,17 @@ async fn connect_unauthenticated_to_vetted_addrs(
                 );
                 return match account.imap.tls {
                     TlsMode::Tls => {
-                        handshake_with_connector(connector, &account.imap.host, stream, remaining)
-                            .await
+                        handshake_with_connector(
+                            connector.clone(),
+                            &account.imap.host,
+                            stream,
+                            remaining,
+                        )
+                        .await
                     }
                     TlsMode::StartTls => {
                         starttls_with_connector(
-                            connector,
+                            connector.clone(),
                             &account.imap.host,
                             stream,
                             remaining,

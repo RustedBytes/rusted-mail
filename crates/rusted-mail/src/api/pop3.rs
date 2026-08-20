@@ -20,7 +20,7 @@ pub enum Pop3TlsMode {
     /// Keep the entire session in plaintext.
     ///
     /// Passwords and message contents are exposed to the network. Use this
-    /// only for explicitly trusted local test services such as Inbucket.
+    /// only for explicitly trusted, isolated local test services.
     PlainText,
 }
 

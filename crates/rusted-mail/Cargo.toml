@@ -23,8 +23,8 @@ include = [
 
 [features]
 default = []
-# Test-only integration with the plaintext Inbucket SMTP and POP3 server.
-inbucket-e2e = []
+# Test-only integration with a containerized Stalwart mail server.
+stalwart-e2e = []
 maik-integration = []
 turso-native-sync = ["turso/sync"]
 crypto-openpgp = [

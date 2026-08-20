@@ -206,7 +206,7 @@ No optional feature is enabled by default.
 | `crypto-openpgp` | Enables OpenPGP message processing | Preview; forwarded by JNI, Android, and Python packages |
 | `crypto-smime` | Enables S/MIME message processing | Preview; forwarded by JNI, Android, and Python packages |
 
-`maik-integration` and `inbucket-e2e` exist only for optional mail integration
+`maik-integration` and `stalwart-e2e` exist only for optional mail integration
 test suites; they are not application features.
 
 ## Build from source
@@ -223,15 +223,16 @@ cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
 ```
 
-Run the containerized Inbucket SMTP and POP3 E2E suite (Docker required):
+Run the containerized Stalwart all-protocol E2E suite (Docker required):
 
 ```bash
-./scripts/test-inbucket-e2e.sh
+./scripts/test-stalwart-e2e.sh
 ```
 
-Inbucket does not implement IMAP or JMAP, so the shared SMTP and POP3 surfaces
-are exercised against it. See [the Inbucket coverage matrix](tests/e2e/inbucket/README.md)
-for the exact protocol boundary and assertions.
+One pinned Stalwart instance provides authenticated SMTP submission, IMAP,
+POP3, and JMAP for the same account. See
+[the Stalwart coverage matrix](tests/e2e/stalwart/README.md) for the exact
+assertions and fixture lifecycle.
 
 With the Android prerequisites installed, run the Kotlin/JVM checks:
 

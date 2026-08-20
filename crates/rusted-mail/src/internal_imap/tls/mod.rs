@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use rustls_pki_types::ServerName;
+use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -104,8 +104,25 @@ pub async fn connect_starttls_with_timeouts(
 
 /// Build a [`TlsConnector`] using the Mozilla web PKI root certificates.
 pub fn default_tls_connector() -> Result<TlsConnector, ClientError> {
+    tls_connector_with_additional_roots(std::iter::empty::<Vec<u8>>())
+}
+
+/// Build a [`TlsConnector`] using the Mozilla roots plus caller-provided DER
+/// certificates.
+pub fn tls_connector_with_additional_roots<I, B>(roots: I) -> Result<TlsConnector, ClientError>
+where
+    I: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+{
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in roots {
+        root_store
+            .add(CertificateDer::from(root.as_ref().to_vec()))
+            .map_err(|error| {
+                ClientError::CommandFailed(format!("invalid TLS root certificate: {error}"))
+            })?;
+    }
     let config = ClientConfig::builder_with_provider(Arc::new(
         tokio_rustls::rustls::crypto::ring::default_provider(),
     ))

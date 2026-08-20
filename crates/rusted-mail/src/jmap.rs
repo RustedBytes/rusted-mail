@@ -22,9 +22,7 @@ use crate::models::{
     JmapMailboxQueryRequest, JmapMailboxRights, JmapOpenSessionResponse, JmapQueryResult,
     JmapSessionInfo, RuntimeConfig,
 };
-use crate::network_security::{
-    parse_public_https_url, validate_public_hostname, validate_runtime_host_target,
-};
+use crate::network_security::validate_runtime_host_target;
 use crate::runtime::next_random_positive_id;
 
 static JMAP_SESSIONS: std::sync::LazyLock<DashMap<i64, Arc<Mutex<Client>>>> =
@@ -37,7 +35,7 @@ pub async fn jmap_open_session(
     let config: JmapConfig = serde_json::from_str(&config_json)
         .map_err(|e| MailJniError::InvalidRequest(e.to_string()))?;
     validate_jmap_config(&config)?;
-    let session_url = parse_public_https_url(&config.url, "url")?;
+    let session_url = parse_jmap_https_url(&config.url)?;
     validate_jmap_runtime_policy(&config, &session_url).await?;
 
     let runtime_config = crate::session::runtime_config().lock().await.clone();
@@ -410,7 +408,7 @@ where
 
 fn validate_jmap_config(config: &JmapConfig) -> Result<(), MailJniError> {
     validate_non_empty("url", &config.url)?;
-    parse_public_https_url(&config.url, "url")?;
+    parse_jmap_https_url(&config.url)?;
     match &config.credential {
         Credential::Password { secret } => {
             validate_non_empty("password", secret)?;
@@ -423,15 +421,28 @@ fn validate_jmap_config(config: &JmapConfig) -> Result<(), MailJniError> {
         }
         Credential::OAuth { access_token } => validate_non_empty("accessToken", access_token)?,
     }
-    for trusted_host in &config.trusted_hosts {
-        validate_public_hostname(trusted_host, "trustedHosts")?;
-    }
     if config.timeout_ms == 0 {
         return Err(MailJniError::InvalidRequest(
             "timeoutMs must be greater than zero".to_string(),
         ));
     }
     Ok(())
+}
+
+fn parse_jmap_https_url(value: &str) -> Result<url::Url, MailJniError> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|error| MailJniError::InvalidRequest(format!("url is invalid: {error}")))?;
+    if url.scheme() != "https" {
+        return Err(MailJniError::InvalidRequest(
+            "url must use https".to_string(),
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(MailJniError::InvalidRequest(
+            "url must include a host".to_string(),
+        ));
+    }
+    Ok(url)
 }
 
 async fn validate_jmap_runtime_policy(

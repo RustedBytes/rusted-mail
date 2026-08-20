@@ -16,7 +16,7 @@ use lettre::message::{
 };
 use lettre::transport::smtp::{
     authentication::{Credentials as SmtpCredentials, Mechanism},
-    client::{AsyncSmtpConnection, TlsParameters},
+    client::{AsyncSmtpConnection, Certificate as SmtpCertificate, TlsParameters},
     extension::ClientId,
     response::Response as SmtpResponse,
 };

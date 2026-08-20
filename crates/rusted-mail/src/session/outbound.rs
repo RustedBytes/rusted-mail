@@ -4,8 +4,8 @@ use super::{
     ComposedOutboundMessage, Credential, Duration, ForwardRequest, ImapState, MailJniError,
     MailSession, ReplyRequest, RuntimeConfig, SaveDraftResult, SendAndSaveResult, SendRequest,
     SendResult, ServerConfig, SmtpSendError, SocketAddr, SpecialFolderAction,
-    compose_outbound_message, compose_send_and_save_message, debug, ensure_authenticated,
-    ensure_message_size, forward_to_send_request, info, map_imap_error,
+    compose_outbound_message, compose_send_and_save_message, debug, decode_custom_trust_anchors,
+    ensure_authenticated, ensure_message_size, forward_to_send_request, info, map_imap_error,
     prepare_send_request_runtime_policy, refresh_oauth_access_token, reply_to_send_request,
     resolve_runtime_host_socket_addrs, resolve_special_folder, runtime_config,
     send_smtp_over_vetted_addrs, validate_account_runtime_policy, warn, with_session,
@@ -184,6 +184,7 @@ async fn send_smtp_with_refresh(
     let config = runtime_config().lock().await.clone();
     let addrs =
         resolve_runtime_host_socket_addrs(&smtp.host, "smtp.host", smtp.port, &config).await?;
+    let trust_anchors = decode_custom_trust_anchors(&config)?;
     match tokio::time::timeout(
         timeout,
         send_smtp_over_vetted_addrs(
@@ -193,6 +194,7 @@ async fn send_smtp_with_refresh(
             &addrs,
             &composed,
             timeout,
+            &trust_anchors,
         ),
     )
     .await
@@ -227,6 +229,7 @@ async fn retry_oauth_smtp_send(
         access_token: new_token,
     };
     let config = runtime_config().lock().await.clone();
+    let trust_anchors = decode_custom_trust_anchors(&config)?;
     let response = tokio::time::timeout(
         timeout,
         send_smtp_over_vetted_addrs(
@@ -236,6 +239,7 @@ async fn retry_oauth_smtp_send(
             &addrs,
             &composed,
             timeout,
+            &trust_anchors,
         ),
     )
     .await
