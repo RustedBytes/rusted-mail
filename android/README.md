@@ -88,6 +88,29 @@ val client = MailClient.open(
 )
 ```
 
+For a retrieval-only POP3 account, open an independent session:
+
+```kotlin
+val pop3 = Pop3Client.open(
+    Pop3Config(
+        email = "user@example.com",
+        credential = Credential.Password(appPassword),
+        server = Pop3ServerConfig("pop.example.com")
+    )
+)
+
+try {
+    val messages = pop3.list()
+    val first = messages.firstOrNull()?.let { pop3.retrieve(it.sequenceNumber) }
+} finally {
+    pop3.close()
+}
+```
+
+`delete()` marks a message for deletion; the server commits those marks only
+when `close()` successfully sends POP3 `QUIT`. `reset()` clears pending marks.
+See [`docs/api/pop3.md`](../docs/api/pop3.md).
+
 Watch mailbox changes as a cancellable `Flow`:
 
 ```kotlin

@@ -100,7 +100,8 @@ For a retrieval-only POP3 account, use `Pop3AccountConfig` with
 `Pop3ServerConfig::tls` (port 995) or `Pop3ServerConfig::start_tls` (usually
 port 110), then call `MailEngine::connect_pop3`. The owned session supports
 capabilities, status, LIST/UIDL, MIME-parsed or raw retrieval, NOOP,
-DELE/RSET, and QUIT. POP3 is currently exposed by the Rust API.
+DELE/RSET, and QUIT. The same session API is exposed through Python's
+`Pop3Session` and Android's Kotlin `Pop3Client`.
 
 ## Python quick start
 
@@ -176,6 +177,10 @@ client.watchMailboxEvents(IdleRequest(mailbox = "INBOX")).collect { event ->
     // Refresh summaries, flags, or local state.
 }
 ```
+
+Retrieval-only accounts can use `Pop3Client.open(Pop3Config(...))`; see the
+[POP3 Kotlin guide](docs/api/pop3.md) for parsed/raw retrieval and deletion
+semantics.
 
 See the [Android integration guide](android/README.md) for AAR packaging,
 configuration, lifecycle rules, and more examples. The complete Kotlin API is

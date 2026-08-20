@@ -23,7 +23,8 @@ use rusted_mail::api::SendAndSaveResult;
 use rusted_mail::{
     AccountConfig, Attachment, BodyOptions, Credentials, Error, ErrorCode, FetchOptions,
     ImapSession, JmapAccountConfig, JmapEmailQuery, JmapSession, MailEngine, Message, MessageSet,
-    SearchOptions, ServerConfig, TlsMode,
+    Pop3AccountConfig, Pop3ServerConfig, Pop3Session, Pop3TlsMode, SearchOptions, ServerConfig,
+    TlsMode,
 };
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -137,6 +138,34 @@ impl PyServerConfig {
     }
 }
 
+#[pyclass(name = "Pop3ServerConfig", frozen, skip_from_py_object)]
+#[derive(Clone)]
+struct PyPop3ServerConfig {
+    inner: Pop3ServerConfig,
+}
+
+#[pymethods]
+impl PyPop3ServerConfig {
+    #[new]
+    #[pyo3(signature = (host, port, tls_mode="TLS", timeout_seconds=30.0))]
+    fn new(host: String, port: u16, tls_mode: &str, timeout_seconds: f64) -> PyResult<Self> {
+        let tls = match tls_mode {
+            "TLS" => Pop3TlsMode::Tls,
+            "START_TLS" => Pop3TlsMode::StartTls,
+            "PLAIN_TEXT" => Pop3TlsMode::PlainText,
+            _ => {
+                return Err(py_error(Error::InvalidRequest(
+                    "tls_mode must be TLS, START_TLS, or PLAIN_TEXT".to_string(),
+                )));
+            }
+        };
+        let inner = Pop3ServerConfig::new(host, port, tls)
+            .timeout(seconds(timeout_seconds)?)
+            .map_err(py_error)?;
+        Ok(Self { inner })
+    }
+}
+
 #[pyclass(name = "AccountConfig", frozen, skip_from_py_object)]
 #[derive(Clone)]
 struct PyAccountConfig {
@@ -161,6 +190,34 @@ impl PyAccountConfig {
         builder = builder.imap(imap.inner.clone());
         if let Some(smtp) = smtp {
             builder = builder.smtp(smtp.inner.clone());
+        }
+        Ok(Self {
+            inner: builder.build().map_err(py_error)?,
+        })
+    }
+}
+
+#[pyclass(name = "Pop3AccountConfig", frozen, skip_from_py_object)]
+#[derive(Clone)]
+struct PyPop3AccountConfig {
+    inner: Pop3AccountConfig,
+}
+
+#[pymethods]
+impl PyPop3AccountConfig {
+    #[new]
+    #[pyo3(signature = (email, credentials, server, username=None))]
+    fn new(
+        email: String,
+        credentials: PyRef<'_, PyCredentials>,
+        server: PyRef<'_, PyPop3ServerConfig>,
+        username: Option<String>,
+    ) -> PyResult<Self> {
+        let mut builder = Pop3AccountConfig::builder(email)
+            .credentials(credentials.inner.clone())
+            .server(server.inner.clone());
+        if let Some(username) = username {
+            builder = builder.username(username);
         }
         Ok(Self {
             inner: builder.build().map_err(py_error)?,
@@ -506,6 +563,19 @@ impl PyMailEngine {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let session = engine.connect_jmap(account).await.map_err(py_error)?;
             Ok(PyJmapSession::new(session))
+        })
+    }
+
+    fn connect_pop3<'py>(
+        &self,
+        py: Python<'py>,
+        account: PyRef<'_, PyPop3AccountConfig>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let engine = self.inner.clone();
+        let account = account.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let session = engine.connect_pop3(account).await.map_err(py_error)?;
+            Ok(PyPop3Session::new(session))
         })
     }
 }
@@ -1127,6 +1197,113 @@ impl PyImapSession {
     }
 }
 
+type Pop3State = Arc<RwLock<Option<Pop3Session>>>;
+
+#[pyclass(name = "Pop3Session", skip_from_py_object)]
+#[derive(Clone)]
+struct PyPop3Session {
+    state: Pop3State,
+}
+
+impl PyPop3Session {
+    fn new(session: Pop3Session) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(Some(session))),
+        }
+    }
+}
+
+async fn with_pop3<T, F>(state: Pop3State, operation: F) -> Result<T, Error>
+where
+    F: for<'a> FnOnce(&'a Pop3Session) -> futures_util::future::BoxFuture<'a, Result<T, Error>>,
+{
+    let guard = state.read().await;
+    let session = guard.as_ref().ok_or(Error::NotFound)?;
+    operation(session).await
+}
+
+#[pymethods]
+impl PyPop3Session {
+    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_pop3(state, |session| Box::pin(session.capabilities())),
+        )
+    }
+
+    fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(py, with_pop3(state, |session| Box::pin(session.status())))
+    }
+
+    fn list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(py, with_pop3(state, |session| Box::pin(session.list())))
+    }
+
+    fn retrieve<'py>(
+        &self,
+        py: Python<'py>,
+        sequence_number: u32,
+        options: PyRef<'_, PyBodyOptions>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        let options = options.0.clone();
+        future_json(
+            py,
+            with_pop3(state, move |session| {
+                Box::pin(session.retrieve(sequence_number, options))
+            }),
+        )
+    }
+
+    fn retrieve_raw<'py>(
+        &self,
+        py: Python<'py>,
+        sequence_number: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_pop3(state, move |session| {
+                Box::pin(session.retrieve_raw(sequence_number))
+            }),
+        )
+    }
+
+    fn delete<'py>(&self, py: Python<'py>, sequence_number: u32) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(
+            py,
+            with_pop3(state, move |session| {
+                Box::pin(session.delete(sequence_number))
+            }),
+        )
+    }
+
+    fn reset<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(py, with_pop3(state, |session| Box::pin(session.reset())))
+    }
+
+    fn noop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(py, with_pop3(state, |session| Box::pin(session.noop())))
+    }
+
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        future_json(py, async move {
+            let session = state.write().await.take();
+            if let Some(session) = session {
+                session.close().await?;
+            }
+            Ok(())
+        })
+    }
+}
+
 type JmapState = Arc<RwLock<Option<JmapSession>>>;
 
 #[pyclass(name = "JmapSession", skip_from_py_object)]
@@ -1390,7 +1567,9 @@ fn _rusted_mail(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeMailError", module.py().get_type::<NativeMailError>())?;
     module.add_class::<PyCredentials>()?;
     module.add_class::<PyServerConfig>()?;
+    module.add_class::<PyPop3ServerConfig>()?;
     module.add_class::<PyAccountConfig>()?;
+    module.add_class::<PyPop3AccountConfig>()?;
     module.add_class::<PyJmapAccountConfig>()?;
     module.add_class::<PyFetchOptions>()?;
     module.add_class::<PyBodyOptions>()?;
@@ -1401,6 +1580,7 @@ fn _rusted_mail(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMessage>()?;
     module.add_class::<PyMailEngine>()?;
     module.add_class::<PyImapSession>()?;
+    module.add_class::<PyPop3Session>()?;
     module.add_class::<PyJmapSession>()?;
     Ok(())
 }

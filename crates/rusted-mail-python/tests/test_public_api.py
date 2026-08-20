@@ -26,6 +26,11 @@ from rusted_mail import (
     OutboundCrypto,
     OutboundCryptoMode,
     PasswordCredentials,
+    Pop3AccountConfig,
+    Pop3MailboxStatus,
+    Pop3MessageInfo,
+    Pop3ServerConfig,
+    Pop3TlsMode,
     ProviderDiscovery,
     SearchOptions,
     SortCriterion,
@@ -64,6 +69,30 @@ class ModelTests(unittest.TestCase):
     def test_public_exports_are_declared(self) -> None:
         self.assertEqual(rusted_mail.__version__, "0.1.0")
         self.assertIn("MailEngine", rusted_mail.__all__)
+        self.assertIn("Pop3Session", rusted_mail.__all__)
+
+    def test_pop3_configuration_and_results_are_typed(self) -> None:
+        account = Pop3AccountConfig(
+            email="alice@example.com",
+            credentials=PasswordCredentials("pop3-secret"),
+            server=Pop3ServerConfig(
+                "pop.example.com", tls_mode=Pop3TlsMode.START_TLS
+            ),
+            username="alice",
+        )
+        self.assertNotIn("pop3-secret", repr(account))
+        self.assertIsNotNone(account._as_native())
+
+        status = _decode(
+            Pop3MailboxStatus,
+            '{"messageCount":2,"totalOctets":4096}',
+        )
+        self.assertEqual(status.message_count, 2)
+        info = _decode(
+            Pop3MessageInfo,
+            '{"sequenceNumber":1,"octets":2048,"uniqueId":"uid-1"}',
+        )
+        self.assertEqual(info.unique_id, "uid-1")
 
     def test_rich_search_and_sort_use_core_wire_format(self) -> None:
         payload = json.loads(

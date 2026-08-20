@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "Rusted Bytes" }]
-keywords = ["email", "imap", "smtp", "jmap", "asyncio"]
+keywords = ["email", "imap", "smtp", "pop3", "jmap", "asyncio"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "License :: OSI Approved :: MIT License",

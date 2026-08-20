@@ -6,7 +6,7 @@ the library version and review release notes when upgrading.
 
 The library is split into three Android modules:
 
-- `:android`: core Kotlin API, JNI bindings, IMAP/SMTP/JMAP clients, manager contracts, and local/offline APIs.
+- `:android`: core Kotlin API, JNI bindings, IMAP/SMTP/POP3/JMAP clients, manager contracts, and local/offline APIs.
 - `:android-turso-store`: optional encrypted Turso-backed account and credential store for `MailManager`.
 - `:android-turso-cloud`: optional Turso Cloud management API client backed by the native Rust HTTP client.
 
@@ -21,6 +21,7 @@ All three modules require Android API 23 or newer. The core AAR must package
 - [Turso Cloud management](api/turso-cloud.md) — database, group, location, and token management.
 - [IMAP and SMTP](api/imap-smtp.md) — sessions, provider discovery, mailboxes, fetching, searching, mutations, sending, and message cryptography.
 - [JMAP](api/jmap.md) — JMAP sessions, mailboxes, email queries, mutations, and imports.
+- [POP3](api/pop3.md) — retrieval-only sessions, LIST/UIDL, parsed/raw retrieval, and deletion semantics.
 - [MailManager](api/manager.md) — the higher-level account-oriented API.
 - [Logging, OAuth, and errors](api/integration.md) — application hooks and error handling.
 - [Security](api/security.md) — storage, credentials, encryption keys, and synchronization guidance.
@@ -36,7 +37,7 @@ should continue with [Storage and offline operation](api/storage.md) and
 ## Lifecycle at a glance
 
 1. Call `MailClient.init(...)` once, or let `MailManager.initialize()` do it.
-2. Open one `MailClient` or `JmapClient` per active protocol session.
+2. Open one `MailClient`, `Pop3Client`, or `JmapClient` per active protocol session.
 3. Close clients when their account or owning component is no longer active.
 
 Mail and store operations that can block are suspending functions; watch and

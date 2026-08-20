@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from types import TracebackType
 from typing import Any, TypeVar
@@ -39,6 +40,11 @@ from .models import (
     MessageSet,
     MessageSummary,
     MessageThread,
+    Pop3AccountConfig,
+    Pop3Capabilities,
+    Pop3MailboxStatus,
+    Pop3Message,
+    Pop3MessageInfo,
     ProviderDiscovery,
     ReplyMessage,
     SaveDraftResult,
@@ -103,6 +109,11 @@ class MailEngine:
         """Open an authenticated JMAP session."""
         native = await _await_native(self._native.connect_jmap(account._as_native()))
         return JmapSession(native)
+
+    async def connect_pop3(self, account: Pop3AccountConfig) -> Pop3Session:
+        """Open an authenticated POP3 USER/PASS session."""
+        native = await _await_native(self._native.connect_pop3(account._as_native()))
+        return Pop3Session(native)
 
 
 class _AsyncSession:
@@ -430,6 +441,46 @@ class ImapSession(_AsyncSession):
 
     async def set_subscribed(self, mailbox: str, subscribed: bool) -> None:
         _ignore(await _json(self._native.set_subscribed(mailbox, subscribed)))
+
+
+class Pop3Session(_AsyncSession):
+    """An owned asynchronous POP3 mailbox session."""
+
+    def __init__(self, native: Any) -> None:
+        self._native = native
+
+    async def capabilities(self) -> Pop3Capabilities:
+        return _decode(Pop3Capabilities, await _json(self._native.capabilities()))
+
+    async def status(self) -> Pop3MailboxStatus:
+        return _decode(Pop3MailboxStatus, await _json(self._native.status()))
+
+    async def list(self) -> tuple[Pop3MessageInfo, ...]:
+        return _decode_many(Pop3MessageInfo, await _json(self._native.list()))
+
+    async def retrieve(
+        self, sequence_number: int, options: BodyOptions | None = None
+    ) -> Pop3Message:
+        options = options or BodyOptions()
+        return _decode(
+            Pop3Message,
+            await _json(
+                self._native.retrieve(sequence_number, options._as_native())
+            ),
+        )
+
+    async def retrieve_raw(self, sequence_number: int) -> bytes:
+        raw = await _json(self._native.retrieve_raw(sequence_number))
+        return bytes(json.loads(raw))
+
+    async def delete(self, sequence_number: int) -> None:
+        _ignore(await _json(self._native.delete(sequence_number)))
+
+    async def reset(self) -> None:
+        _ignore(await _json(self._native.reset()))
+
+    async def noop(self) -> None:
+        _ignore(await _json(self._native.noop()))
 
 
 class JmapSession(_AsyncSession):

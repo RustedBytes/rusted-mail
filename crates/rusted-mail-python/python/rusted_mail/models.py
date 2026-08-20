@@ -21,6 +21,14 @@ class TlsMode(str, Enum):
     START_TLS = "START_TLS"
 
 
+class Pop3TlsMode(str, Enum):
+    """TLS behavior for a POP3 endpoint."""
+
+    TLS = "TLS"
+    START_TLS = "START_TLS"
+    PLAIN_TEXT = "PLAIN_TEXT"
+
+
 @dataclass(frozen=True, slots=True)
 class PasswordCredentials:
     """Password or application-password credentials."""
@@ -79,6 +87,43 @@ class AccountConfig:
                 self.imap._as_native(),
                 self.username,
                 None if self.smtp is None else self.smtp._as_native(),
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3ServerConfig:
+    """Connection settings for a POP3 server."""
+
+    host: str
+    port: int = 995
+    tls_mode: Pop3TlsMode = Pop3TlsMode.TLS
+    timeout_seconds: float = 30.0
+
+    def _as_native(self) -> Any:
+        return _native_value(
+            lambda: _native.Pop3ServerConfig(
+                self.host, self.port, self.tls_mode.value, self.timeout_seconds
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3AccountConfig:
+    """Configuration for a POP3 USER/PASS mailbox session."""
+
+    email: str
+    credentials: Credentials = field(repr=False)
+    server: Pop3ServerConfig
+    username: str | None = None
+
+    def _as_native(self) -> Any:
+        return _native_value(
+            lambda: _native.Pop3AccountConfig(
+                self.email,
+                self.credentials._as_native(),
+                self.server._as_native(),
+                self.username,
             )
         )
 
@@ -915,6 +960,42 @@ class MessageBody:
     attachments: tuple[AttachmentInfo, ...]
     crypto: MessageCryptoStatus
     raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3Capabilities:
+    """Capabilities advertised by a POP3 server."""
+
+    entries: tuple[str, ...]
+    uidl: bool
+    top: bool
+    user: bool
+    starttls: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3MailboxStatus:
+    """POP3 mailbox message and octet totals."""
+
+    message_count: int
+    total_octets: int
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3MessageInfo:
+    """Sequence number, size, and optional UIDL for one POP3 message."""
+
+    sequence_number: int
+    octets: int
+    unique_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Pop3Message:
+    """A POP3 message with session metadata and parsed MIME content."""
+
+    info: Pop3MessageInfo
+    body: MessageBody
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,6 @@
 """Typed async Python bindings for the Rusted Mail engine."""
 
-from .client import ImapSession, JmapSession, MailEngine
+from .client import ImapSession, JmapSession, MailEngine, Pop3Session
 from .errors import ErrorCode, MailError
 from .models import (
     AccountConfig,
@@ -60,6 +60,13 @@ from .models import (
     OutboundCrypto,
     OutboundCryptoMode,
     PasswordCredentials,
+    Pop3AccountConfig,
+    Pop3Capabilities,
+    Pop3MailboxStatus,
+    Pop3Message,
+    Pop3MessageInfo,
+    Pop3ServerConfig,
+    Pop3TlsMode,
     ProviderDiscovery,
     ProviderDiscoverySource,
     QuotaResource,
@@ -145,6 +152,14 @@ __all__ = [
     "OutboundCrypto",
     "OutboundCryptoMode",
     "PasswordCredentials",
+    "Pop3AccountConfig",
+    "Pop3Capabilities",
+    "Pop3MailboxStatus",
+    "Pop3Message",
+    "Pop3MessageInfo",
+    "Pop3ServerConfig",
+    "Pop3Session",
+    "Pop3TlsMode",
     "ProviderDiscovery",
     "ProviderDiscoverySource",
     "QuotaResource",

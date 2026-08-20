@@ -7,6 +7,8 @@ internal object MailJsonWriteCodec {
 
     fun jmapConfig(config: JmapConfig): String = MailJsonWriteCore.jmapConfig(config)
 
+    fun pop3Config(config: Pop3Config): String = MailJsonWriteCore.pop3Config(config)
+
     fun fetchQuery(query: FetchQuery): String = MailJsonWriteCore.fetchQuery(query)
 
     fun searchRequest(request: SearchRequest): String = MailJsonWriteCore.searchRequest(request)

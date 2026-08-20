@@ -187,9 +187,9 @@ internal object MailJsonImapMessageCodec {
     fun threads(envelopeJson: String): List<MessageThread> =
         envelopeValueArray(envelopeJson).mapJsonObjects { thread(it) }
 
-    fun body(envelopeJson: String): MessageBody {
-        val value = envelopeValue(envelopeJson)
-        return MessageBody(
+    fun body(envelopeJson: String): MessageBody = body(envelopeValue(envelopeJson))
+
+    fun body(value: JSONObject): MessageBody = MessageBody(
             uid = value.getInt("uid"),
             subject = value.optStringOrNull("subject"),
             from = value.optStringOrNull("from"),
@@ -211,7 +211,6 @@ internal object MailJsonImapMessageCodec {
             crypto = value.optJSONObject("crypto")?.let(::jsonMessageCryptoStatus) ?: MessageCryptoStatus(),
             raw = value.getString("raw")
         )
-    }
 
     fun attachmentData(envelopeJson: String): AttachmentData {
         val value = envelopeValue(envelopeJson)

@@ -28,6 +28,21 @@ internal object MailJsonReadCore {
     fun jmapEmailOrNull(envelopeJson: String): JmapEmail? =
         MailJsonJmapCodec.jmapEmailOrNull(envelopeJson)
 
+    fun pop3Capabilities(envelopeJson: String): Pop3Capabilities =
+        MailJsonPop3Codec.capabilities(envelopeJson)
+
+    fun pop3Status(envelopeJson: String): Pop3MailboxStatus =
+        MailJsonPop3Codec.status(envelopeJson)
+
+    fun pop3Messages(envelopeJson: String): List<Pop3MessageInfo> =
+        MailJsonPop3Codec.messages(envelopeJson)
+
+    fun pop3Message(envelopeJson: String): Pop3Message =
+        MailJsonPop3Codec.message(envelopeJson)
+
+    fun pop3Raw(envelopeJson: String): ByteArray =
+        MailJsonPop3Codec.raw(envelopeJson)
+
     fun providerPreset(envelopeJson: String): ProviderPreset =
         MailJsonRuntimeAccountCodec.providerPreset(envelopeJson)
 

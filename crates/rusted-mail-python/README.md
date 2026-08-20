@@ -1,7 +1,7 @@
 # Rusted Mail for Python
 
 Typed, asynchronous Python bindings for the Rusted Mail protocol engine. The
-package exposes provider discovery, IMAP/SMTP sessions, and JMAP through native
+package exposes provider discovery, IMAP/SMTP, POP3, and JMAP through native
 `asyncio` awaitables. It supports Python 3.10 and newer with a stable ABI wheel.
 
 The portable protocol surface now includes:
@@ -10,6 +10,7 @@ The portable protocol surface now includes:
 - namespace, quota, incremental mailbox sync, bounded IDLE watches, and expunge;
 - complete or chunked attachment downloads;
 - SMTP connectivity checks, replies, forwards, sent-folder persistence, and drafts;
+- POP3 status, LIST/UIDL, parsed/raw retrieval, deletion/reset, and NOOP;
 - S/MIME and OpenPGP verification, decryption, signing, and encryption controls;
 - JMAP mailbox filters, expanded email queries and sorting, raw-message import,
   and bulk keyword updates.
@@ -116,6 +117,30 @@ async with await engine.connect_jmap(account) as jmap:
     imported = await jmap.import_email(
         JmapEmailImport.from_bytes(raw_message, (mailboxes[0].id,))
     )
+```
+
+## POP3
+
+```python
+from rusted_mail import (
+    BodyOptions,
+    MailEngine,
+    PasswordCredentials,
+    Pop3AccountConfig,
+    Pop3ServerConfig,
+)
+
+account = Pop3AccountConfig(
+    email="alice@example.com",
+    credentials=PasswordCredentials("application-password"),
+    server=Pop3ServerConfig("pop.example.com"),
+)
+
+engine = MailEngine()
+async with await engine.connect_pop3(account) as pop3:
+    for info in await pop3.list():
+        message = await pop3.retrieve(info.sequence_number, BodyOptions())
+        print(message.body.subject)
 ```
 
 Kotlin-only Android lifecycle constructs such as `Flow`, `MailManager`, Android

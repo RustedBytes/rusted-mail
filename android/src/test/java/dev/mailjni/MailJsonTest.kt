@@ -8,6 +8,107 @@ import org.junit.Test
 
 class MailJsonTest {
     @Test
+    fun pop3ConfigSerializesPlainTextTestEndpoint() {
+        val json = JSONObject(
+            MailJson.pop3Config(
+                Pop3Config(
+                    email = "alice@example.com",
+                    username = "alice",
+                    credential = Credential.Password("secret"),
+                    server = Pop3ServerConfig(
+                        host = "127.0.0.1",
+                        port = 1110,
+                        tls = Pop3TlsMode.PlainText,
+                        timeoutMs = 5_000
+                    )
+                )
+            )
+        )
+
+        assertEquals("alice@example.com", json.getString("email"))
+        assertEquals("alice", json.getString("username"))
+        assertEquals("password", json.getJSONObject("credential").getString("type"))
+        assertEquals("secret", json.getJSONObject("credential").getString("secret"))
+        assertEquals("plainText", json.getJSONObject("server").getString("tls"))
+        assertEquals(5_000L, json.getJSONObject("server").getLong("timeoutMs"))
+    }
+
+    @Test
+    fun pop3ResponsesParseIntoTypedModels() {
+        val capabilitiesEnvelope = JSONObject()
+            .put("ok", true)
+            .put(
+                "value",
+                JSONObject()
+                    .put("entries", JSONArray(listOf("UIDL", "TOP")))
+                    .put("uidl", true)
+                    .put("top", true)
+                    .put("user", true)
+                    .put("starttls", false)
+            )
+            .toString()
+        val listEnvelope = JSONObject()
+            .put("ok", true)
+            .put(
+                "value",
+                JSONArray(
+                    listOf(
+                        JSONObject()
+                            .put("sequenceNumber", 1)
+                            .put("octets", 128)
+                            .put("uniqueId", "message-1")
+                    )
+                )
+            )
+            .toString()
+        val rawEnvelope = JSONObject()
+            .put("ok", true)
+            .put("value", JSONArray(listOf(0, 127, 128, 255)))
+            .toString()
+
+        val capabilities = MailJson.pop3Capabilities(capabilitiesEnvelope)
+        val messages = MailJson.pop3Messages(listEnvelope)
+        val raw = MailJson.pop3Raw(rawEnvelope)
+
+        assertTrue(capabilities.uidl)
+        assertEquals(listOf("UIDL", "TOP"), capabilities.entries)
+        assertEquals(Pop3MessageInfo(1, 128, "message-1"), messages.single())
+        assertTrue(raw.contentEquals(byteArrayOf(0, 127, -128, -1)))
+    }
+
+    @Test
+    fun pop3RetrievedMessageParsesSharedMessageBody() {
+        val envelope = JSONObject()
+            .put("ok", true)
+            .put(
+                "value",
+                JSONObject()
+                    .put(
+                        "info",
+                        JSONObject()
+                            .put("sequenceNumber", 2)
+                            .put("octets", 256)
+                            .put("uniqueId", JSONObject.NULL)
+                    )
+                    .put(
+                        "body",
+                        JSONObject()
+                            .put("uid", 2)
+                            .put("subject", "POP3 test")
+                            .put("text", "hello")
+                            .put("raw", "")
+                    )
+            )
+            .toString()
+
+        val message = MailJson.pop3Message(envelope)
+
+        assertEquals(2L, message.info.sequenceNumber)
+        assertEquals("POP3 test", message.body.subject)
+        assertEquals("hello", message.body.text)
+    }
+
+    @Test
     fun runtimeConfigSerializesDnsServers() {
         val json = JSONObject(
             MailJson.runtimeConfig(

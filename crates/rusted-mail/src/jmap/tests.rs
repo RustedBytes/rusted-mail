@@ -35,7 +35,7 @@ fn jmap_import_size_check_uses_decoded_base64_length() {
 }
 
 #[test]
-fn jmap_config_validation_rejects_empty_url_and_zero_timeout() {
+fn jmap_config_validation_rejects_invalid_static_fields() {
     let mut config: JmapConfig = serde_json::from_str(
         r#"{
                 "url":"https://jmap.example.com/session",
@@ -69,17 +69,12 @@ fn jmap_config_validation_rejects_empty_url_and_zero_timeout() {
     ));
 
     config.url = "https://127.0.0.1/session".to_string();
-    assert!(matches!(
-        validate_jmap_config(&config),
-        Err(MailJniError::InvalidRequest(_))
-    ));
+    // Private-target policy is runtime-dependent and validated asynchronously.
+    assert!(validate_jmap_config(&config).is_ok());
 
     config.url = "https://jmap.example.com/session".to_string();
     config.trusted_hosts = vec!["localhost".to_string()];
-    assert!(matches!(
-        validate_jmap_config(&config),
-        Err(MailJniError::InvalidRequest(_))
-    ));
+    assert!(validate_jmap_config(&config).is_ok());
 }
 
 #[test]

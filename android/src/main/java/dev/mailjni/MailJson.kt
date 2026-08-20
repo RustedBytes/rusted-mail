@@ -7,6 +7,8 @@ internal object MailJson {
 
     fun jmapConfig(config: JmapConfig): String = MailJsonWriteCodec.jmapConfig(config)
 
+    fun pop3Config(config: Pop3Config): String = MailJsonWriteCodec.pop3Config(config)
+
     fun fetchQuery(query: FetchQuery): String = MailJsonWriteCodec.fetchQuery(query)
 
     fun searchRequest(request: SearchRequest): String = MailJsonWriteCodec.searchRequest(request)
@@ -76,6 +78,16 @@ internal object MailJson {
     fun jmapEmail(envelopeJson: String): JmapEmail = MailJsonReadCodec.jmapEmail(envelopeJson)
 
     fun jmapEmailOrNull(envelopeJson: String): JmapEmail? = MailJsonReadCodec.jmapEmailOrNull(envelopeJson)
+
+    fun pop3Capabilities(envelopeJson: String): Pop3Capabilities = MailJsonReadCodec.pop3Capabilities(envelopeJson)
+
+    fun pop3Status(envelopeJson: String): Pop3MailboxStatus = MailJsonReadCodec.pop3Status(envelopeJson)
+
+    fun pop3Messages(envelopeJson: String): List<Pop3MessageInfo> = MailJsonReadCodec.pop3Messages(envelopeJson)
+
+    fun pop3Message(envelopeJson: String): Pop3Message = MailJsonReadCodec.pop3Message(envelopeJson)
+
+    fun pop3Raw(envelopeJson: String): ByteArray = MailJsonReadCodec.pop3Raw(envelopeJson)
 
     fun providerPreset(envelopeJson: String): ProviderPreset = MailJsonReadCodec.providerPreset(envelopeJson)
 

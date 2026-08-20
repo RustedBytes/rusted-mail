@@ -150,6 +150,29 @@ internal class MailNative private constructor() {
             emailId: String,
             continuation: Continuation<String>
         ): Long
+        @JvmStatic external fun pop3OpenSession(configJson: String, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3Capabilities(sessionId: Long, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3Status(sessionId: Long, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3List(sessionId: Long, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3Retrieve(
+            sessionId: Long,
+            sequenceNumber: Long,
+            optionsJson: String,
+            continuation: Continuation<String>
+        ): Long
+        @JvmStatic external fun pop3RetrieveRaw(
+            sessionId: Long,
+            sequenceNumber: Long,
+            continuation: Continuation<String>
+        ): Long
+        @JvmStatic external fun pop3Delete(
+            sessionId: Long,
+            sequenceNumber: Long,
+            continuation: Continuation<String>
+        ): Long
+        @JvmStatic external fun pop3Reset(sessionId: Long, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3Noop(sessionId: Long, continuation: Continuation<String>): Long
+        @JvmStatic external fun pop3CloseSession(sessionId: Long, continuation: Continuation<String>): Long
         @JvmStatic external fun openSession(accountJson: String, continuation: Continuation<String>): Long
         @JvmStatic external fun checkSmtpConnection(accountJson: String, continuation: Continuation<String>): Long
         @JvmStatic external fun closeSession(sessionId: Long, continuation: Continuation<String>): Long
