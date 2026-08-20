@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Protocol and storage engine for IMAP, SMTP, and JMAP mail clients"
+description = "Protocol and storage engine for IMAP, SMTP, POP3, and JMAP mail clients"
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/rusted-mail"
@@ -23,7 +23,7 @@ include = [
 
 [features]
 default = []
-# Test-only integration with the unauthenticated, plaintext Inbucket SMTP server.
+# Test-only integration with the plaintext Inbucket SMTP and POP3 server.
 inbucket-e2e = []
 maik-integration = []
 turso-native-sync = ["turso/sync"]

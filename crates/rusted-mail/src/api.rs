@@ -1,7 +1,7 @@
 //! Typed, platform-independent API for mail applications.
 //!
 //! Start with [`MailEngine`], create an [`AccountConfig`] with its builder,
-//! and connect to obtain an [`ImapSession`] or [`JmapSession`]. Session methods
+//! and connect to obtain an [`ImapSession`], [`Pop3Session`], or [`JmapSession`]. Session methods
 //! accept Rust request types and return typed results; JSON serialization and
 //! native session handles remain private implementation details.
 
@@ -17,12 +17,14 @@ use crate::error::Error;
 mod account;
 mod engine;
 mod message;
+mod pop3;
 mod requests;
 mod sessions;
 
 pub use account::*;
 pub use engine::*;
 pub use message::*;
+pub use pop3::*;
 pub use requests::*;
 pub use sessions::*;
 

@@ -1,11 +1,10 @@
 // Inbucket end-to-end tests.
 //
 // Inbucket intentionally exposes unauthenticated plaintext SMTP, while the
-// public rusted-mail account transport requires authenticated TLS/STARTTLS.
-// These tests therefore exercise the public typed message model and the real
-// rusted-mail MIME composer, then deliver the exact composed envelope and bytes
-// through a test-only plaintext transport. Inbucket's REST API is the external
-// delivery oracle.
+// public rusted-mail SMTP account transport requires authenticated
+// TLS/STARTTLS. The test therefore delivers the production-composed message
+// through a test-only plaintext SMTP transport. It then uses rusted-mail's
+// public POP3 API end to end; Inbucket's REST API is the external oracle.
 
 #[derive(Debug, serde::Deserialize)]
 struct InbucketMessageHeader {
@@ -47,6 +46,17 @@ fn inbucket_smtp_port() -> u16 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(12_500)
+}
+
+fn inbucket_pop3_host() -> String {
+    std::env::var("INBUCKET_POP3_HOST").unwrap_or_else(|_| inbucket_smtp_host())
+}
+
+fn inbucket_pop3_port() -> u16 {
+    std::env::var("INBUCKET_POP3_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(11_100)
 }
 
 fn inbucket_http_base_url() -> String {
@@ -108,6 +118,35 @@ async fn wait_for_inbucket_message(
     }
 }
 
+async fn wait_for_empty_inbucket_mailbox(client: &reqwest::Client, mailbox: &str) {
+    let url = format!("{}/api/v1/mailbox/{mailbox}", inbucket_http_base_url());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("list Inbucket mailbox");
+        assert!(
+            response.status().is_success(),
+            "Inbucket mailbox list failed: {}",
+            response.status()
+        );
+        let messages = response
+            .json::<Vec<InbucketMessageHeader>>()
+            .await
+            .expect("decode Inbucket mailbox list");
+        if messages.is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Inbucket mailbox {mailbox:?} was not emptied by POP3 QUIT"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 fn header_values<'a>(
     headers: &'a std::collections::HashMap<String, Vec<String>>,
     name: &str,
@@ -120,7 +159,7 @@ fn header_values<'a>(
 
 #[test]
 #[ignore = "requires the Inbucket Docker service; run scripts/test-inbucket-e2e.sh"]
-fn inbucket_e2e_smtp_delivery_and_rejection() {
+fn inbucket_e2e_smtp_delivery_pop3_retrieval_and_rejection() {
     RUNTIME.block_on(async {
         use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
@@ -248,6 +287,103 @@ fn inbucket_e2e_smtp_delivery_and_rejection() {
             .await
             .expect("read Inbucket attachment");
         assert_eq!(downloaded.as_ref(), attachment_bytes);
+
+        let engine = crate::MailEngine::builder()
+            .allow_private_network_target(inbucket_pop3_host())
+            .allow_port(inbucket_pop3_port())
+            .build()
+            .await
+            .expect("configure the public client for local Inbucket POP3");
+        let pop3_account = crate::Pop3AccountConfig::builder(&to)
+            .username(&to_mailbox)
+            .credentials(crate::Credentials::password("accepted-by-inbucket"))
+            .server(crate::Pop3ServerConfig::plain_text(
+                inbucket_pop3_host(),
+                inbucket_pop3_port(),
+            ))
+            .build()
+            .expect("build typed POP3 account");
+        let pop3 = engine
+            .connect_pop3(pop3_account)
+            .await
+            .expect("connect to Inbucket POP3");
+
+        let capabilities = pop3.capabilities().await.expect("read POP3 capabilities");
+        assert!(capabilities.user);
+        assert!(capabilities.uidl);
+        assert!(capabilities.top);
+        assert!(!capabilities.starttls);
+
+        let status = pop3.status().await.expect("read POP3 mailbox status");
+        assert_eq!(status.message_count, 1);
+        assert!(status.total_octets > 0);
+
+        let messages = pop3.list().await.expect("list POP3 messages");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].octets > 0);
+        assert!(messages[0].unique_id.as_deref().is_some_and(|id| !id.is_empty()));
+
+        let raw = pop3
+            .retrieve_raw(messages[0].sequence_number)
+            .await
+            .expect("retrieve raw POP3 message");
+        assert!(String::from_utf8_lossy(&raw).contains(&subject));
+
+        let message = pop3
+            .retrieve(
+                messages[0].sequence_number,
+                crate::BodyOptions::default().include_raw(true),
+            )
+            .await
+            .expect("retrieve and parse POP3 message");
+        assert_eq!(message.info, messages[0]);
+        assert_eq!(message.body.uid, messages[0].sequence_number);
+        assert_eq!(message.body.subject.as_deref(), Some(subject.as_str()));
+        assert!(
+            message
+                .body
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Plain body from rusted-mail"))
+        );
+        assert!(
+            message
+                .body
+                .html
+                .as_deref()
+                .is_some_and(|html| html.contains("HTML body from"))
+        );
+        assert_eq!(message.body.attachments.len(), 1);
+        assert_eq!(
+            message.body.attachments[0].filename.as_deref(),
+            Some("e2e.txt")
+        );
+        assert!(message.body.raw.contains(&subject));
+        pop3.noop().await.expect("POP3 NOOP");
+
+        pop3.delete(messages[0].sequence_number)
+            .await
+            .expect("mark POP3 message deleted");
+        assert_eq!(
+            pop3.status()
+                .await
+                .expect("status after POP3 deletion mark")
+                .message_count,
+            0
+        );
+        pop3.reset().await.expect("reset POP3 deletion marks");
+        assert_eq!(
+            pop3.status()
+                .await
+                .expect("status after POP3 reset")
+                .message_count,
+            1
+        );
+        pop3.delete(messages[0].sequence_number)
+            .await
+            .expect("mark POP3 message deleted again");
+        pop3.close().await.expect("commit POP3 deletion with QUIT");
+        wait_for_empty_inbucket_mailbox(&http, &to_mailbox).await;
 
         let rejected_request = SendRequest {
             from: None,

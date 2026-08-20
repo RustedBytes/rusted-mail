@@ -57,3 +57,32 @@ fn request_helpers_serialize_with_the_existing_camel_case_contract() {
     let attachment = Attachment::bytes("hello.txt", "text/plain", b"hello");
     assert!(!format!("{attachment:?}").contains("aGVsbG8="));
 }
+
+#[test]
+fn pop3_account_builder_validates_password_transport_and_redacts_secret() {
+    let account = Pop3AccountConfig::builder("alice@example.com")
+        .username("alice")
+        .credentials(Credentials::password("pop3-secret"))
+        .server(Pop3ServerConfig::tls("pop.example.com", 995))
+        .build()
+        .unwrap();
+
+    assert_eq!(account.email(), "alice@example.com");
+    assert_eq!(account.username(), "alice");
+    assert_eq!(account.server().host(), "pop.example.com");
+    assert_eq!(account.server().port(), 995);
+    assert_eq!(account.server().tls_mode(), Pop3TlsMode::Tls);
+    assert!(!format!("{account:?}").contains("pop3-secret"));
+
+    let oauth = Pop3AccountConfig::builder("alice@example.com")
+        .credentials(Credentials::oauth("bearer-secret"))
+        .server(Pop3ServerConfig::start_tls("pop.example.com", 110))
+        .build();
+    assert!(matches!(oauth, Err(Error::UnsupportedAuth(_))));
+
+    let invalid_port = Pop3AccountConfig::builder("alice@example.com")
+        .credentials(Credentials::password("secret"))
+        .server(Pop3ServerConfig::plain_text("localhost", 0))
+        .build();
+    assert!(matches!(invalid_port, Err(Error::InvalidRequest(_))));
+}

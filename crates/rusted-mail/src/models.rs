@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::internal_imap as imap_rs;
 use imap_rs::client::Capabilities;
 
-const DEFAULT_ALLOWED_MAIL_PORTS: &[u16] = &[993, 143, 465, 587];
+const DEFAULT_ALLOWED_MAIL_PORTS: &[u16] = &[993, 143, 995, 110, 465, 587];
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_SUMMARY_PREVIEW_BYTES: usize = 16 * 1024;

@@ -1,7 +1,7 @@
 # rusted-mail
 
 `rusted-mail` is a typed, asynchronous protocol and storage engine for mail
-applications. It provides IMAP, SMTP, JMAP, provider discovery, local storage,
+applications. It provides IMAP, SMTP, POP3, JMAP, provider discovery, local storage,
 offline operations, and optional OpenPGP/S/MIME support without linking JNI or
 an Android runtime.
 
@@ -40,8 +40,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The API also exposes owned `JmapSession` handles, typed message actions,
+The API also exposes owned `Pop3Session` and `JmapSession` handles, typed message actions,
 attachment helpers, mailbox management, searches, and provider discovery.
+
+## POP3 retrieval
+
+```rust,no_run
+use rusted_mail::{
+    BodyOptions, Credentials, MailEngine, Pop3AccountConfig, Pop3ServerConfig,
+};
+
+# async fn example() -> Result<(), rusted_mail::Error> {
+let account = Pop3AccountConfig::builder("alice@example.com")
+    .credentials(Credentials::password("application-password"))
+    .server(Pop3ServerConfig::tls("pop.example.com", 995))
+    .build()?;
+
+let session = MailEngine::new().connect_pop3(account).await?;
+for info in session.list().await? {
+    let message = session
+        .retrieve(info.sequence_number, BodyOptions::default())
+        .await?;
+    println!("{:?}", message.body.subject);
+}
+session.close().await?;
+# Ok(())
+# }
+```
+
+`Pop3ServerConfig::start_tls` upgrades with STLS. The explicit
+`plain_text` constructor is intended only for trusted local services such as
+Inbucket. Private/local endpoints and nonstandard ports also require exact
+opt-in with `MailEngine::builder().allow_private_network_target(...).allow_port(...)`.
 
 ## Features
 

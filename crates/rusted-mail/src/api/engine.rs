@@ -1,8 +1,8 @@
 //! Engine construction, runtime defaults, connection, and provider discovery.
 
 use super::{
-    AccountConfig, Duration, Error, ImapSession, JmapAccountConfig, JmapSession, ProviderDiscovery,
-    Serialize, duration_ms, invalid, to_json,
+    AccountConfig, Duration, Error, ImapSession, JmapAccountConfig, JmapSession, Pop3AccountConfig,
+    Pop3Session, ProviderDiscovery, Serialize, duration_ms, invalid, to_json,
 };
 
 /// A configured entry point for protocol sessions and provider discovery.
@@ -55,6 +55,16 @@ impl MailEngine {
         })
     }
 
+    /// Connects and authenticates to a POP3 mailbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the target violates runtime network policy, the
+    /// TLS negotiation fails, or the server rejects the credentials.
+    pub async fn connect_pop3(&self, account: Pop3AccountConfig) -> Result<Pop3Session, Error> {
+        Pop3Session::connect(account).await
+    }
+
     /// Discovers likely IMAP and SMTP settings for an email address or domain.
     ///
     /// # Errors
@@ -78,6 +88,8 @@ pub struct MailEngineBuilder {
     timeout: Option<Duration>,
     max_attachment_bytes: Option<usize>,
     log_level: Option<String>,
+    private_network_allowlist: Vec<String>,
+    allowed_ports: Vec<u16>,
 }
 
 impl MailEngineBuilder {
@@ -99,6 +111,23 @@ impl MailEngineBuilder {
         self
     }
 
+    /// Allows one exact private or local hostname/IP network target.
+    ///
+    /// This is intended for explicitly trusted enterprise or test endpoints.
+    /// Hostnames are matched exactly; schemes, paths, ports, and wildcards are
+    /// rejected during [`build`](Self::build).
+    pub fn allow_private_network_target(mut self, host: impl Into<String>) -> Self {
+        self.private_network_allowlist.push(host.into());
+        self
+    }
+
+    /// Adds a permitted mail-server port, replacing the default port set when
+    /// at least one custom port is supplied.
+    pub fn allow_port(mut self, port: u16) -> Self {
+        self.allowed_ports.push(port);
+        self
+    }
+
     /// Validates and installs the runtime settings.
     ///
     /// # Errors
@@ -113,10 +142,23 @@ impl MailEngineBuilder {
         if self.max_attachment_bytes == Some(0) {
             return Err(invalid("max_attachment_bytes must be greater than zero"));
         }
+        if self.allowed_ports.contains(&0) {
+            return Err(invalid("allowed ports must be greater than zero"));
+        }
+        let network = if self.private_network_allowlist.is_empty() && self.allowed_ports.is_empty()
+        {
+            None
+        } else {
+            Some(EngineNetworkConfig {
+                private_network_allowlist: self.private_network_allowlist,
+                allowed_ports: self.allowed_ports,
+            })
+        };
         let config = EngineConfig {
             timeout_ms: self.timeout.map(duration_ms).transpose()?,
             max_attachment_bytes: self.max_attachment_bytes,
             log_level: self.log_level,
+            network,
         };
         crate::session::set_runtime_config(to_json(&config)?).await?;
         Ok(MailEngine::new())
@@ -132,4 +174,15 @@ struct EngineConfig {
     max_attachment_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<EngineNetworkConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineNetworkConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    private_network_allowlist: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_ports: Vec<u16>,
 }

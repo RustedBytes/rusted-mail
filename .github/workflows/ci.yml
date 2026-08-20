@@ -139,7 +139,7 @@ jobs:
         run: ./gradlew :android:compileReleaseSources :android-turso-store:compileReleaseSources :android-turso-cloud:compileReleaseSources --no-daemon
 
   inbucket-e2e:
-    name: Inbucket SMTP E2E
+    name: Inbucket SMTP and POP3 E2E
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -159,6 +159,8 @@ jobs:
     env:
       INBUCKET_SMTP_HOST: 127.0.0.1
       INBUCKET_SMTP_PORT: 12500
+      INBUCKET_POP3_HOST: 127.0.0.1
+      INBUCKET_POP3_PORT: 11100
       INBUCKET_HTTP_URL: http://127.0.0.1:19000
 
     steps:
@@ -174,4 +176,4 @@ jobs:
       - name: Run Inbucket E2E tests
         run: >-
           cargo test --locked -p rusted-mail --features inbucket-e2e
-          inbucket_e2e_smtp_delivery_and_rejection -- --ignored --nocapture
+          inbucket_e2e_smtp_delivery_pop3_retrieval_and_rejection -- --ignored --nocapture

@@ -3,7 +3,7 @@
 //! `rusted-mail` contains the platform-independent implementation shared by
 //! the project's native integrations. It provides the protocol, persistence,
 //! synchronization, provider-discovery, and message-processing machinery for
-//! IMAP, SMTP, and JMAP mail clients. It does **not** link JNI or produce an
+//! IMAP, SMTP, POP3, and JMAP mail clients. It does **not** link JNI or produce an
 //! Android shared library.
 //!
 //! # Package structure
@@ -87,6 +87,7 @@ pub mod models;
 mod network_security;
 #[doc(hidden)]
 pub mod oauth_provider;
+mod pop3;
 #[doc(hidden)]
 pub mod provider_autodiscovery;
 #[doc(hidden)]
@@ -103,8 +104,10 @@ pub use api::{
     AccountConfig, AccountConfigBuilder, Attachment, BodyOptions, Credentials, FetchOptions,
     ImapSession, JmapAccountConfig, JmapAccountConfigBuilder, JmapEmail, JmapEmailQuery,
     JmapMailbox, JmapSession, MailEngine, MailEngineBuilder, MailboxInfo, MailboxStats, Message,
-    MessageBody, MessageBuilder, MessageSet, MessageSummary, ProviderDiscovery,
-    ProviderDiscoverySource, SearchOptions, SendResult, ServerConfig, SpecialFolders, TlsMode,
+    MessageBody, MessageBuilder, MessageSet, MessageSummary, Pop3AccountConfig,
+    Pop3AccountConfigBuilder, Pop3Capabilities, Pop3MailboxStatus, Pop3Message, Pop3MessageInfo,
+    Pop3ServerConfig, Pop3Session, Pop3TlsMode, ProviderDiscovery, ProviderDiscoverySource,
+    SearchOptions, SendResult, ServerConfig, SpecialFolders, TlsMode,
 };
 #[doc(hidden)]
 pub use error::MailJniError;

@@ -41,10 +41,19 @@ impl Credentials {
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Password { secret } => require_text("password", secret),
             Self::OAuth { access_token } => require_text("OAuth access token", access_token),
+        }
+    }
+
+    pub(crate) fn password_secret(&self) -> Result<&str, Error> {
+        match self {
+            Self::Password { secret } => Ok(secret),
+            Self::OAuth { .. } => Err(Error::UnsupportedAuth(
+                "POP3 currently supports USER/PASS password authentication".to_string(),
+            )),
         }
     }
 }

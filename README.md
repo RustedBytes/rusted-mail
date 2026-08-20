@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A typed, asynchronous mail engine for Rust, Python, and Android. Rusted Mail
-combines IMAP, SMTP, JMAP, provider discovery, local storage, and offline
+combines IMAP, SMTP, POP3, JMAP, provider discovery, local storage, and offline
 operations behind native Rust and Kotlin APIs.
 
 The engine is independent of JNI. Rust applications can use `rusted-mail`
@@ -17,8 +17,8 @@ by the same engine.
 
 ## Why Rusted Mail?
 
-- **One mail engine:** IMAP receive and management, SMTP sending, and JMAP
-  workflows share a consistent model.
+- **One mail engine:** IMAP receive and management, SMTP sending, POP3
+  retrieval, and JMAP workflows share a consistent model.
 - **Typed public APIs:** Rust callers use builders, owned sessions, request
   types, and structured errors rather than the internal JSON protocol.
 - **Android-ready:** Kotlin suspending functions and `Flow` APIs are packaged
@@ -95,6 +95,12 @@ The Rust API also provides JMAP sessions, provider discovery, mailbox
 management, typed searches and message actions, attachment helpers, and
 structured error codes. See the [engine guide](crates/rusted-mail/README.md)
 and generated rustdoc for the complete public surface.
+
+For a retrieval-only POP3 account, use `Pop3AccountConfig` with
+`Pop3ServerConfig::tls` (port 995) or `Pop3ServerConfig::start_tls` (usually
+port 110), then call `MailEngine::connect_pop3`. The owned session supports
+capabilities, status, LIST/UIDL, MIME-parsed or raw retrieval, NOOP,
+DELE/RSET, and QUIT. POP3 is currently exposed by the Rust API.
 
 ## Python quick start
 
@@ -181,6 +187,7 @@ documented in [docs/API.md](docs/API.md).
 | --- | --- |
 | IMAP | mailbox listing and selection, search, sort, thread, fetch, flags, move/copy, archive, spam, trash, expunge, quota, namespace, and mailbox event polling |
 | SMTP | send, reply, forward, drafts, and send-and-save workflows |
+| POP3 | TLS, STLS, or explicitly plaintext USER/PASS sessions; status, LIST/UIDL, parsed/raw retrieval, deletion/reset, NOOP, and QUIT |
 | JMAP | session discovery, mailboxes, email queries, import, keyword updates, mailbox assignment, and destroy operations |
 | Attachments | metadata, fetching, and chunked streaming with configurable size limits |
 | Discovery | built-in provider presets, Thunderbird autoconfig, ISPDB, DNS SRV, and conventional-host probing |
@@ -199,7 +206,7 @@ No optional feature is enabled by default.
 | `crypto-openpgp` | Enables OpenPGP message processing | Preview; forwarded by JNI, Android, and Python packages |
 | `crypto-smime` | Enables S/MIME message processing | Preview; forwarded by JNI, Android, and Python packages |
 
-`maik-integration` and `inbucket-e2e` exist only for optional SMTP integration
+`maik-integration` and `inbucket-e2e` exist only for optional mail integration
 test suites; they are not application features.
 
 ## Build from source
@@ -216,14 +223,14 @@ cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
 ```
 
-Run the containerized Inbucket SMTP E2E suite (Docker required):
+Run the containerized Inbucket SMTP and POP3 E2E suite (Docker required):
 
 ```bash
 ./scripts/test-inbucket-e2e.sh
 ```
 
-Inbucket does not implement IMAP or JMAP, so only the shared SMTP surface can
-be exercised against it. See [the Inbucket coverage matrix](tests/e2e/inbucket/README.md)
+Inbucket does not implement IMAP or JMAP, so the shared SMTP and POP3 surfaces
+are exercised against it. See [the Inbucket coverage matrix](tests/e2e/inbucket/README.md)
 for the exact protocol boundary and assertions.
 
 With the Android prerequisites installed, run the Kotlin/JVM checks:
@@ -278,7 +285,9 @@ Android application
 
 - Credentials are redacted from Rust debug output and should never be written
   to application logs.
-- TLS or STARTTLS is required by the typed server configuration.
+- TLS or STARTTLS is required by IMAP and SMTP typed server configuration.
+  POP3 additionally exposes an explicit plaintext mode for trusted local test
+  services; it must not be used across an untrusted network.
 - Private, local, link-local, and otherwise restricted network targets are
   rejected by default. Use exact runtime allowlist entries for intentional
   enterprise endpoints instead of globally permitting private targets.
