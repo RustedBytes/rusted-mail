@@ -22,6 +22,7 @@ on:
       - "gradlew"
       - "gradlew.bat"
       - "scripts/**"
+      - "tests/e2e/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
@@ -41,6 +42,7 @@ on:
       - "gradlew"
       - "gradlew.bat"
       - "scripts/**"
+      - "tests/e2e/**"
       - ".github/workflows/ci.yml"
 
 jobs:
@@ -135,3 +137,41 @@ jobs:
 
       - name: Android source compile
         run: ./gradlew :android:compileReleaseSources :android-turso-store:compileReleaseSources :android-turso-cloud:compileReleaseSources --no-daemon
+
+  inbucket-e2e:
+    name: Inbucket SMTP E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      inbucket:
+        image: inbucket/inbucket:3.1.1
+        env:
+          INBUCKET_LOGLEVEL: warn
+          INBUCKET_STORAGE_TYPE: memory
+          INBUCKET_STORAGE_RETENTIONPERIOD: 0
+          INBUCKET_SMTP_REJECTDOMAINS: rejected.test
+        ports:
+          - 12500:2500
+          - 19000:9000
+          - 11100:1100
+
+    env:
+      INBUCKET_SMTP_HOST: 127.0.0.1
+      INBUCKET_SMTP_PORT: 12500
+      INBUCKET_HTTP_URL: http://127.0.0.1:19000
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Inbucket E2E tests
+        run: >-
+          cargo test --locked -p rusted-mail --features inbucket-e2e
+          inbucket_e2e_smtp_delivery_and_rejection -- --ignored --nocapture

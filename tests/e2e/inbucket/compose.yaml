@@ -1,0 +1,14 @@
+name: rusted-mail-inbucket-e2e
+
+services:
+  inbucket:
+    image: inbucket/inbucket:3.1.1
+    environment:
+      INBUCKET_LOGLEVEL: warn
+      INBUCKET_STORAGE_TYPE: memory
+      INBUCKET_STORAGE_RETENTIONPERIOD: 0
+      INBUCKET_SMTP_REJECTDOMAINS: rejected.test
+    ports:
+      - "${INBUCKET_SMTP_PORT:-12500}:2500"
+      - "${INBUCKET_HTTP_PORT:-19000}:9000"
+      - "${INBUCKET_POP3_PORT:-11100}:1100"

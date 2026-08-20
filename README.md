@@ -199,8 +199,8 @@ No optional feature is enabled by default.
 | `crypto-openpgp` | Enables OpenPGP message processing | Preview; forwarded by JNI, Android, and Python packages |
 | `crypto-smime` | Enables S/MIME message processing | Preview; forwarded by JNI, Android, and Python packages |
 
-`maik-integration` exists only for the optional SMTP integration test suite; it
-is not an application feature.
+`maik-integration` and `inbucket-e2e` exist only for optional SMTP integration
+test suites; they are not application features.
 
 ## Build from source
 
@@ -215,6 +215,16 @@ cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
 ```
+
+Run the containerized Inbucket SMTP E2E suite (Docker required):
+
+```bash
+./scripts/test-inbucket-e2e.sh
+```
+
+Inbucket does not implement IMAP or JMAP, so only the shared SMTP surface can
+be exercised against it. See [the Inbucket coverage matrix](tests/e2e/inbucket/README.md)
+for the exact protocol boundary and assertions.
 
 With the Android prerequisites installed, run the Kotlin/JVM checks:
 

@@ -110,3 +110,5 @@ include!("tests/parsing.rs");
 include!("tests/crypto_messages.rs");
 include!("tests/attachments.rs");
 include!("tests/contracts.rs");
+#[cfg(feature = "inbucket-e2e")]
+include!("tests/inbucket_e2e.rs");

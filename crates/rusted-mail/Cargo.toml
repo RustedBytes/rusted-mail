@@ -23,6 +23,8 @@ include = [
 
 [features]
 default = []
+# Test-only integration with the unauthenticated, plaintext Inbucket SMTP server.
+inbucket-e2e = []
 maik-integration = []
 turso-native-sync = ["turso/sync"]
 crypto-openpgp = [
