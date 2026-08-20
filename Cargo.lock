@@ -4009,7 +4009,7 @@ dependencies = [
 
 [[package]]
 name = "rusted-mail"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-kw",
  "ahash",
@@ -4072,14 +4072,14 @@ dependencies = [
 
 [[package]]
 name = "rusted-mail-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusted-mail-jni",
 ]
 
 [[package]]
 name = "rusted-mail-jni"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dashmap",
  "jni",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "rusted-mail-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "pyo3",
