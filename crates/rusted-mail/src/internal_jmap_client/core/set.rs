@@ -10,9 +10,9 @@
  */
 
 use crate::internal_jmap_client::Error;
-use ahash::AHashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
 use super::{Object, RequestParams, request::ResultReference};
@@ -36,10 +36,10 @@ pub struct SetRequest<O: SetObject> {
     if_in_state: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    create: Option<AHashMap<String, O>>,
+    create: Option<HashMap<String, O>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    update: Option<AHashMap<String, O>>,
+    update: Option<HashMap<String, O>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     destroy: Option<Vec<String>>,
@@ -65,22 +65,22 @@ pub struct SetResponse<O: SetObject> {
     new_state: Option<String>,
 
     #[serde(rename = "created")]
-    created: Option<AHashMap<String, O>>,
+    created: Option<HashMap<String, O>>,
 
     #[serde(rename = "updated")]
-    updated: Option<AHashMap<String, Option<O>>>,
+    updated: Option<HashMap<String, Option<O>>>,
 
     #[serde(rename = "destroyed")]
     destroyed: Option<Vec<String>>,
 
     #[serde(rename = "notCreated")]
-    not_created: Option<AHashMap<String, SetError<O::Property>>>,
+    not_created: Option<HashMap<String, SetError<O::Property>>>,
 
     #[serde(rename = "notUpdated")]
-    not_updated: Option<AHashMap<String, SetError<O::Property>>>,
+    not_updated: Option<HashMap<String, SetError<O::Property>>>,
 
     #[serde(rename = "notDestroyed")]
-    not_destroyed: Option<AHashMap<String, SetError<O::Property>>>,
+    not_destroyed: Option<HashMap<String, SetError<O::Property>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,7 +181,7 @@ impl<O: SetObject> SetRequest<O> {
         let create_id = self.create.as_ref().map_or(0, |c| c.len());
         let create_id_str = format!("c{create_id}");
         self.create
-            .get_or_insert_with(AHashMap::new)
+            .get_or_insert_with(HashMap::new)
             .insert(create_id_str.clone(), O::new(create_id.into()));
         self.create
             .as_mut()
@@ -193,7 +193,7 @@ impl<O: SetObject> SetRequest<O> {
     pub fn create_with_id(&mut self, create_id: impl Into<String>) -> &mut O {
         let create_id = create_id.into();
         self.create
-            .get_or_insert_with(AHashMap::new)
+            .get_or_insert_with(HashMap::new)
             .insert(create_id.clone(), O::new(0.into()));
         self.create.as_mut().unwrap().get_mut(&create_id).unwrap()
     }
@@ -202,7 +202,7 @@ impl<O: SetObject> SetRequest<O> {
         let create_id = self.create.as_ref().map_or(0, |c| c.len());
         let create_id_str = format!("c{create_id}");
         self.create
-            .get_or_insert_with(AHashMap::new)
+            .get_or_insert_with(HashMap::new)
             .insert(create_id_str.clone(), item);
         create_id_str
     }
@@ -210,14 +210,14 @@ impl<O: SetObject> SetRequest<O> {
     pub fn update(&mut self, id: impl Into<String>) -> &mut O {
         let id: String = id.into();
         self.update
-            .get_or_insert_with(AHashMap::new)
+            .get_or_insert_with(HashMap::new)
             .insert(id.clone(), O::new(None));
         self.update.as_mut().unwrap().get_mut(&id).unwrap()
     }
 
     pub fn update_item(&mut self, id: impl Into<String>, item: O) {
         self.update
-            .get_or_insert_with(AHashMap::new)
+            .get_or_insert_with(HashMap::new)
             .insert(id.into(), item);
     }
 
@@ -304,9 +304,7 @@ impl<O: SetObject> SetResponse<O> {
     }
 
     pub fn take_updated_ids(&mut self) -> Option<Vec<String>> {
-        self.updated
-            .take()
-            .map(|map| map.into_iter().map(|(k, _)| k).collect())
+        self.updated.take().map(|map| map.into_keys().collect())
     }
 
     pub fn destroyed_ids(&self) -> Option<impl Iterator<Item = &String>> {
@@ -454,6 +452,6 @@ pub fn list_not_set<O>(list: &Option<Vec<O>>) -> bool {
     matches!(list, Some(list) if list.is_empty() )
 }
 
-pub fn map_not_set<K, V>(list: &Option<AHashMap<K, V>>) -> bool {
+pub fn map_not_set<K, V>(list: &Option<HashMap<K, V>>) -> bool {
     matches!(list, Some(list) if list.is_empty() )
 }

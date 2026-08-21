@@ -13,8 +13,8 @@ pub mod parser;
 pub mod stream;
 
 use crate::internal_jmap_client::{CalendarAlert, DataType, core::session::URLParser};
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub enum URLParameter {
     Types,
@@ -42,11 +42,11 @@ pub enum PushNotification {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
     id: Option<String>,
-    changes: AHashMap<String, AHashMap<DataType, String>>,
+    changes: HashMap<String, HashMap<DataType, String>>,
 }
 
 impl Changes {
-    pub fn new(id: Option<String>, changes: AHashMap<String, AHashMap<DataType, String>>) -> Self {
+    pub fn new(id: Option<String>, changes: HashMap<String, HashMap<DataType, String>>) -> Self {
         Self { id, changes }
     }
 
@@ -54,7 +54,7 @@ impl Changes {
         self.id.as_deref()
     }
 
-    pub fn account_changes(&mut self, account_id: &str) -> Option<AHashMap<DataType, String>> {
+    pub fn account_changes(&mut self, account_id: &str) -> Option<HashMap<DataType, String>> {
         self.changes.remove(account_id)
     }
 
@@ -72,7 +72,7 @@ impl Changes {
             .any(|changes| changes.contains_key(&type_))
     }
 
-    pub fn into_inner(self) -> AHashMap<String, AHashMap<DataType, String>> {
+    pub fn into_inner(self) -> HashMap<String, HashMap<DataType, String>> {
         self.changes
     }
 

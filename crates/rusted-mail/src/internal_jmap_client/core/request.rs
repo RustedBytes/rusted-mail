@@ -26,8 +26,8 @@ use crate::internal_jmap_client::{
     thread::Thread,
     vacation_response::VacationResponse,
 };
-use ahash::AHashMap;
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 
 use super::{
     RequestParams,
@@ -54,7 +54,7 @@ pub struct Request<'x> {
 
     #[serde(rename = "createdIds")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_ids: Option<AHashMap<String, String>>,
+    pub created_ids: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -501,7 +501,6 @@ impl<'x> Request<'x> {
         self
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send(self) -> crate::internal_jmap_client::Result<Response<TaggedMethodResponse>> {
         self.client.send(&self).await
     }
@@ -511,7 +510,6 @@ impl<'x> Request<'x> {
         self.client.send_ws(self).await
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_single<T>(self) -> crate::internal_jmap_client::Result<T>
     where
         T: DeserializeOwned,

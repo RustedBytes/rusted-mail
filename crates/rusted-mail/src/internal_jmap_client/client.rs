@@ -17,7 +17,6 @@ use crate::internal_jmap_client::{
         session::{Session, URLPart},
     },
 };
-use ahash::AHashSet;
 use base64::{Engine, engine::general_purpose};
 #[cfg(any())]
 use reqwest::blocking::{Client as HttpClient, Response};
@@ -28,9 +27,10 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 use std::{
+    collections::HashSet,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -50,11 +50,11 @@ pub enum Credentials {
 }
 
 pub struct Client {
-    session: parking_lot::Mutex<Arc<Session>>,
+    session: Mutex<Arc<Session>>,
     session_url: String,
     api_url: String,
     session_updated: AtomicBool,
-    trusted_hosts: Arc<AHashSet<String>>,
+    trusted_hosts: Arc<HashSet<String>>,
 
     upload_url: Vec<URLPart<blob::URLParameter>>,
     download_url: Vec<URLPart<blob::URLParameter>>,
@@ -74,7 +74,7 @@ pub struct Client {
 
 pub struct ClientBuilder {
     credentials: Option<Credentials>,
-    trusted_hosts: AHashSet<String>,
+    trusted_hosts: HashSet<String>,
     forwarded_for: Option<String>,
     accept_invalid_certs: bool,
     timeout: Duration,
@@ -94,7 +94,7 @@ impl ClientBuilder {
     pub fn new() -> Self {
         Self {
             credentials: None,
-            trusted_hosts: AHashSet::new(),
+            trusted_hosts: HashSet::new(),
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             forwarded_for: None,
             accept_invalid_certs: false,
@@ -198,7 +198,6 @@ impl ClientBuilder {
     /// Connects to the JMAP API Session URL.
     ///
     /// Setting up [Credentials](struct.ClientBuilder.html#method.credentials) must be done before calling this function.
-    #[maybe_async::maybe_async]
     pub async fn connect(self, url: &str) -> crate::internal_jmap_client::Result<Client> {
         let authorization = match self.credentials.expect("Missing credentials") {
             Credentials::Basic(s) => format!("Basic {s}"),
@@ -274,7 +273,7 @@ impl ClientBuilder {
             upload_url: URLPart::parse(session.upload_url())?,
             event_source_url: URLPart::parse(session.event_source_url())?,
             api_url: session.api_url().to_string(),
-            session: parking_lot::Mutex::new(Arc::new(session)),
+            session: Mutex::new(Arc::new(session)),
             session_url,
             session_updated: true.into(),
             accept_invalid_certs: self.accept_invalid_certs,
@@ -320,7 +319,10 @@ impl Client {
     }
 
     pub fn session(&self) -> Arc<Session> {
-        self.session.lock().clone()
+        self.session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn session_url(&self) -> &str {
@@ -349,7 +351,6 @@ impl Client {
         })
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send<R>(
         &self,
         request: &request::Request<'_>,
@@ -377,14 +378,19 @@ impl Client {
             .await?,
         )?;
 
-        if response.session_state() != self.session.lock().state() {
+        if response.session_state()
+            != self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state()
+        {
             self.session_updated.store(false, Ordering::Relaxed);
         }
 
         Ok(response)
     }
 
-    #[maybe_async::maybe_async]
     pub async fn refresh_session(&self) -> crate::internal_jmap_client::Result<()> {
         let session: Session = serde_json::from_slice(
             &Client::handle_error(
@@ -404,7 +410,10 @@ impl Client {
             .bytes()
             .await?,
         )?;
-        *self.session.lock() = Arc::new(session);
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(session);
         self.session_updated.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -447,7 +456,6 @@ impl Client {
         &self.event_source_url
     }
 
-    #[maybe_async::maybe_async]
     pub async fn handle_error(response: Response) -> crate::internal_jmap_client::Result<Response> {
         if response.status().is_success() {
             Ok(response)

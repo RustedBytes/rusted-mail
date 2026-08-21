@@ -26,7 +26,6 @@ use crate::internal_jmap_client::{
 use super::{Address, EmailSubmission, Property, UndoStatus};
 
 impl Client {
-    #[maybe_async::maybe_async]
     pub async fn email_submission_create(
         &self,
         email_id: impl Into<String>,
@@ -46,7 +45,6 @@ impl Client {
             .created(&id)
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_create_envelope<S, T, U>(
         &self,
         email_id: impl Into<String>,
@@ -74,7 +72,6 @@ impl Client {
             .created(&id)
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_change_status(
         &self,
         id: &str,
@@ -91,7 +88,6 @@ impl Client {
             .updated(id)
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_destroy(
         &self,
         id: &str,
@@ -104,7 +100,6 @@ impl Client {
             .destroyed(id)
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_get(
         &self,
         id: &str,
@@ -121,7 +116,6 @@ impl Client {
             .map(|mut r| r.take_list().pop())
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_query(
         &self,
         filter: Option<impl Into<Filter<super::query::Filter>>>,
@@ -138,7 +132,6 @@ impl Client {
         request.send_single::<QueryResponse>().await
     }
 
-    #[maybe_async::maybe_async]
     pub async fn email_submission_changes(
         &self,
         since_state: impl Into<String>,
@@ -162,7 +155,6 @@ impl Request<'_> {
         .email_submission_get_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_get_email_submission(
         self,
     ) -> crate::internal_jmap_client::Result<EmailSubmissionGetResponse> {
@@ -184,7 +176,6 @@ impl Request<'_> {
         .changes_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_changes_email_submission(
         self,
     ) -> crate::internal_jmap_client::Result<ChangesResponse<EmailSubmission<Get>>> {
@@ -200,7 +191,6 @@ impl Request<'_> {
         .email_submission_query_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_query_email_submission(
         self,
     ) -> crate::internal_jmap_client::Result<QueryResponse> {
@@ -222,7 +212,6 @@ impl Request<'_> {
         .email_submission_query_changes_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_query_email_submission_changes(
         self,
     ) -> crate::internal_jmap_client::Result<QueryChangesResponse> {
@@ -238,7 +227,6 @@ impl Request<'_> {
         .email_submission_set_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_set_email_submission(
         self,
     ) -> crate::internal_jmap_client::Result<EmailSubmissionSetResponse> {

@@ -216,8 +216,8 @@ pub mod vacation_response;
 use crate::internal_jmap_client::core::error::MethodError;
 use crate::internal_jmap_client::core::error::ProblemDetails;
 use crate::internal_jmap_client::core::set::SetError;
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Display;
 
 #[cfg(any())]
@@ -408,7 +408,7 @@ pub enum DataType {
 #[serde(tag = "@type")]
 pub enum PushObject {
     StateChange {
-        changed: AHashMap<String, AHashMap<DataType, String>>,
+        changed: HashMap<String, HashMap<DataType, String>>,
     },
     EmailPush {
         #[serde(rename = "accountId")]

@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::internal_jmap_client as jmap_client;
 use base64::Engine as _;
-use dashmap::DashMap;
 use jmap_client::client::{Client, Credentials};
 use jmap_client::core::query::{Filter as JmapFilter, QueryResponse};
 use jmap_client::email::{self, Email, EmailAddress, EmailBodyPart, Property};
@@ -25,8 +25,8 @@ use crate::models::{
 use crate::network_security::validate_runtime_host_target;
 use crate::runtime::next_random_positive_id;
 
-static JMAP_SESSIONS: std::sync::LazyLock<DashMap<i64, Arc<Mutex<Client>>>> =
-    std::sync::LazyLock::new(DashMap::new);
+static JMAP_SESSIONS: std::sync::LazyLock<RwLock<HashMap<i64, Arc<Mutex<Client>>>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 static NEXT_JMAP_SESSION_ID: AtomicI64 = AtomicI64::new(1);
 
 pub async fn jmap_open_session(
@@ -69,9 +69,16 @@ pub async fn jmap_open_session(
         client.set_default_account_id(default_account_id);
     }
     let default_account_id = client.default_account_id().to_string();
-    let session_id =
-        next_random_positive_id(&NEXT_JMAP_SESSION_ID, |id| JMAP_SESSIONS.contains_key(&id));
-    JMAP_SESSIONS.insert(session_id, Arc::new(Mutex::new(client)));
+    let session_id = next_random_positive_id(&NEXT_JMAP_SESSION_ID, |id| {
+        JMAP_SESSIONS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id)
+    });
+    JMAP_SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id, Arc::new(Mutex::new(client)));
     info!(session_id, "JMAP session opened");
     Ok(JmapOpenSessionResponse {
         session_id,
@@ -82,6 +89,8 @@ pub async fn jmap_open_session(
 #[allow(clippy::unused_async)] // All session entry points intentionally share an async API.
 pub async fn jmap_close_session(session_id: i64) -> Result<Value, MailJniError> {
     JMAP_SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&session_id)
         .ok_or(MailJniError::NotFound)?;
     info!(session_id, "JMAP session closed");
@@ -91,7 +100,10 @@ pub async fn jmap_close_session(session_id: i64) -> Result<Value, MailJniError> 
 /// Removes a JMAP session when its typed owner is dropped.
 #[doc(hidden)]
 pub fn discard_jmap_session(session_id: i64) {
-    JMAP_SESSIONS.remove(&session_id);
+    JMAP_SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&session_id);
 }
 
 pub async fn jmap_session_info(session_id: i64) -> Result<JmapSessionInfo, MailJniError> {
@@ -400,8 +412,10 @@ where
     Fut: std::future::Future<Output = Result<T, MailJniError>>,
 {
     let session = JMAP_SESSIONS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&session_id)
-        .map(|entry| Arc::clone(entry.value()))
+        .cloned()
         .ok_or(MailJniError::NotFound)?;
     f(session).await
 }

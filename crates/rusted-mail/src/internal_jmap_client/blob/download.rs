@@ -18,7 +18,6 @@ use reqwest::Client as HttpClient;
 use reqwest::blocking::Client as HttpClient;
 
 impl Client {
-    #[maybe_async::maybe_async]
     pub async fn download(&self, blob_id: &str) -> crate::internal_jmap_client::Result<Vec<u8>> {
         let account_id = self.default_account_id();
         let mut download_url = String::with_capacity(

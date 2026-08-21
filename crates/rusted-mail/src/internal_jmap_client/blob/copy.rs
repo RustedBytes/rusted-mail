@@ -9,8 +9,8 @@
  * except according to those terms.
  */
 
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::internal_jmap_client::{
     Error,
@@ -34,9 +34,9 @@ pub struct CopyBlobResponse {
     #[serde(rename = "accountId")]
     account_id: String,
     #[serde(rename = "copied")]
-    copied: Option<AHashMap<String, String>>,
+    copied: Option<HashMap<String, String>>,
     #[serde(rename = "notCopied")]
-    not_copied: Option<AHashMap<String, SetError<String>>>,
+    not_copied: Option<HashMap<String, SetError<String>>>,
 }
 
 impl CopyBlobRequest {

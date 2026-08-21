@@ -15,8 +15,8 @@ pub mod query;
 pub mod set;
 
 use crate::internal_jmap_client::core::set::{list_not_set, map_not_set, string_not_set};
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Display;
 
 use crate::internal_jmap_client::{
@@ -73,12 +73,12 @@ pub struct Principal<State = Get> {
     members: Option<Vec<String>>,
 
     #[serde(skip_serializing_if = "map_not_set")]
-    acl: Option<AHashMap<String, Vec<ACL>>>,
+    acl: Option<HashMap<String, Vec<ACL>>>,
 
     #[serde(flatten)]
     #[serde(skip_deserializing)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    property_patch: Option<AHashMap<String, bool>>,
+    property_patch: Option<HashMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Copy)]

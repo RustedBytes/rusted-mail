@@ -385,10 +385,18 @@ async fn mailbox_stats_omits_highestmodseq_without_condstore() {
         },
         smtp: None,
     };
-    let session_id = next_random_positive_id(&NEXT_SESSION_ID, |id| SESSIONS.contains_key(&id));
+    let session_id = next_random_positive_id(&NEXT_SESSION_ID, |id| {
+        SESSIONS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id)
+    });
     let (mut session, mut server_io) = authenticated_mail_session("IMAP4rev1").await;
     session.account = account;
-    SESSIONS.insert(session_id, Arc::new(Mutex::new(session)));
+    SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id, Arc::new(Mutex::new(session)));
 
     let client = tokio::spawn(async move { mailbox_stats(session_id, "INBOX".to_string()).await });
 

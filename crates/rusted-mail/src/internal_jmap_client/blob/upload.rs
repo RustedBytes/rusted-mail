@@ -34,7 +34,6 @@ pub struct UploadResponse {
 }
 
 impl Client {
-    #[maybe_async::maybe_async]
     pub async fn upload(
         &self,
         account_id: Option<&str>,

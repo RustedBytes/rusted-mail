@@ -115,9 +115,9 @@ impl EventParser {
                         } else {
                             None
                         },
-                        changes: ahash::AHashMap::from_iter([(
+                        changes: std::collections::HashMap::from_iter([(
                             "ping".to_string(),
-                            ahash::AHashMap::new(),
+                            std::collections::HashMap::new(),
                         )]),
                     })));
                 }

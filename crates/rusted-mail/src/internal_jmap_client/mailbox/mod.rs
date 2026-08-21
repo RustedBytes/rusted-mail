@@ -20,8 +20,8 @@ use crate::internal_jmap_client::core::set::{map_not_set, string_not_set};
 use crate::internal_jmap_client::mailbox::set::role_not_set;
 use crate::internal_jmap_client::principal::ACL;
 use crate::internal_jmap_client::{Get, Set};
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Display;
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -99,18 +99,18 @@ pub struct Mailbox<State = Get> {
 
     #[serde(rename = "shareWith")]
     #[serde(skip_serializing_if = "map_not_set")]
-    share_with: Option<AHashMap<String, AHashMap<ACL, bool>>>,
+    share_with: Option<HashMap<String, HashMap<ACL, bool>>>,
 
     #[serde(flatten)]
     #[serde(skip_deserializing)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    acl_patch: Option<AHashMap<String, ACLPatch>>,
+    acl_patch: Option<HashMap<String, ACLPatch>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ACLPatch {
-    Replace(AHashMap<ACL, bool>),
+    Replace(HashMap<ACL, bool>),
     Set(bool),
 }
 

@@ -13,19 +13,19 @@ use crate::internal_jmap_client::{
     URI,
     email::{MailCapabilities, SubmissionCapabilities},
 };
-use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(rename = "capabilities")]
-    capabilities: AHashMap<String, Capabilities>,
+    capabilities: HashMap<String, Capabilities>,
 
     #[serde(rename = "accounts")]
-    accounts: AHashMap<String, Account>,
+    accounts: HashMap<String, Account>,
 
     #[serde(rename = "primaryAccounts")]
-    primary_accounts: AHashMap<String, String>,
+    primary_accounts: HashMap<String, String>,
 
     #[serde(rename = "username")]
     username: String,
@@ -58,7 +58,7 @@ pub struct Account {
     is_read_only: bool,
 
     #[serde(rename = "accountCapabilities")]
-    account_capabilities: AHashMap<String, Capabilities>,
+    account_capabilities: HashMap<String, Capabilities>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

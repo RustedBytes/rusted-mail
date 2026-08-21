@@ -24,6 +24,17 @@ use crate::models::{
     MessageCryptoStatus, OutboundCrypto, OutboundCryptoMode,
 };
 
+#[derive(Debug)]
+struct PgpHelperError(&'static str);
+
+impl std::fmt::Display for PgpHelperError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PgpHelperError {}
+
 #[allow(clippy::needless_pass_by_value)] // Consistent with the outbound protection pipeline.
 pub(crate) fn protect(
     raw: Vec<u8>,
@@ -713,11 +724,9 @@ impl VerificationHelper for PgpVerificationHelper {
         if self.good > 0 && self.bad == 0 {
             Ok(())
         } else if self.unknown > 0 {
-            Err(anyhow::anyhow!(
-                "OpenPGP signature verification failed: unknown key"
-            ))
+            Err(PgpHelperError("OpenPGP signature verification failed: unknown key").into())
         } else {
-            Err(anyhow::anyhow!("OpenPGP signature verification failed"))
+            Err(PgpHelperError("OpenPGP signature verification failed").into())
         }
     }
 }
@@ -813,9 +822,10 @@ impl DecryptionHelper for PgpDecryptionHelper {
                 }
             }
         }
-        Err(anyhow::anyhow!(
-            "OpenPGP message could not be decrypted with supplied key material"
-        ))
+        Err(
+            PgpHelperError("OpenPGP message could not be decrypted with supplied key material")
+                .into(),
+        )
     }
 }
 

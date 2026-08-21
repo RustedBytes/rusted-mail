@@ -1,17 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(target_os = "android")]
 use std::ffi::CString;
 use std::net::SocketAddr;
 #[cfg(target_os = "android")]
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::internal_imap as imap_rs;
 use base64::Engine as _;
-use dashmap::DashMap;
 use imap_rs::client::{
     Authenticated, ClientError, Selected, Session, StoreAction, Tls, Unauthenticated,
     session::FetchResult,
@@ -101,8 +100,8 @@ fn android_debug_log(message: &str) {
 #[cfg(not(target_os = "android"))]
 fn android_debug_log(_message: &str) {}
 
-static SESSIONS: std::sync::LazyLock<DashMap<i64, Arc<Mutex<MailSession>>>> =
-    std::sync::LazyLock::new(DashMap::new);
+static SESSIONS: std::sync::LazyLock<RwLock<HashMap<i64, Arc<Mutex<MailSession>>>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 static NEXT_SESSION_ID: AtomicI64 = AtomicI64::new(1);
 
 enum ImapState {
@@ -173,15 +172,23 @@ pub async fn open_session(account_json: String) -> Result<OpenSessionResponse, M
     let imap = tokio::time::timeout(imap_timeout, connect_imap(&mut account))
         .await
         .map_err(|_| MailJniError::Network("IMAP connection timed out".to_string()))??;
-    let id = next_random_positive_id(&NEXT_SESSION_ID, |id| SESSIONS.contains_key(&id));
-    SESSIONS.insert(
-        id,
-        Arc::new(Mutex::new(MailSession {
-            account,
-            imap: ImapState::Authenticated(imap),
-            qresync_enabled: false,
-        })),
-    );
+    let id = next_random_positive_id(&NEXT_SESSION_ID, |id| {
+        SESSIONS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id)
+    });
+    SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            id,
+            Arc::new(Mutex::new(MailSession {
+                account,
+                imap: ImapState::Authenticated(imap),
+                qresync_enabled: false,
+            })),
+        );
     info!(session_id = id, "mail session opened");
     Ok(OpenSessionResponse { session_id: id })
 }
@@ -290,7 +297,11 @@ fn validate_account_runtime_policy(
         }
     }
     if let Some(max_sessions) = config.limits.max_sessions
-        && SESSIONS.len() >= max_sessions
+        && SESSIONS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= max_sessions
     {
         return Err(MailJniError::InvalidRequest(format!(
             "open session count exceeds limits.maxSessions {max_sessions}"
@@ -356,7 +367,11 @@ fn validate_non_empty_clean(name: &str, value: &str) -> Result<(), MailJniError>
 
 pub async fn close_session(session_id: i64) -> Result<Value, MailJniError> {
     info!(session_id, "closing mail session");
-    let (_, session) = SESSIONS.remove(&session_id).ok_or(MailJniError::NotFound)?;
+    let session = SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&session_id)
+        .ok_or(MailJniError::NotFound)?;
     let mut locked = session.lock().await;
     let imap = std::mem::replace(&mut locked.imap, ImapState::Disconnected);
     match imap {
@@ -379,7 +394,10 @@ pub async fn close_session(session_id: i64) -> Result<Value, MailJniError> {
 /// Removes a session without performing an asynchronous logout.
 #[doc(hidden)]
 pub fn discard_session(session_id: i64) {
-    SESSIONS.remove(&session_id);
+    SESSIONS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&session_id);
 }
 
 pub async fn list_mailboxes(session_id: i64) -> Result<Vec<MailboxInfo>, MailJniError> {
@@ -647,8 +665,10 @@ where
     Fut: std::future::Future<Output = Result<T, MailJniError>>,
 {
     let session = SESSIONS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&session_id)
-        .map(|entry| Arc::clone(entry.value()))
+        .cloned()
         .ok_or_else(|| {
             warn!(session_id, "session lookup failed");
             MailJniError::NotFound

@@ -11,7 +11,6 @@
 
 use std::{pin::Pin, sync::Arc};
 
-use ahash::AHashMap;
 use futures_util::{SinkExt, Stream, StreamExt, stream::SplitSink};
 use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
 use rustls::{
@@ -19,6 +18,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream,
@@ -50,7 +50,7 @@ struct WebSocketRequest {
 
     #[serde(rename = "createdIds")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    created_ids: Option<AHashMap<String, String>>,
+    created_ids: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,7 +65,7 @@ pub struct WebSocketResponse {
     method_responses: Vec<TaggedMethodResponse>,
 
     #[serde(rename = "createdIds")]
-    created_ids: Option<AHashMap<String, String>>,
+    created_ids: Option<HashMap<String, String>>,
 
     #[serde(rename = "sessionState")]
     session_state: String,

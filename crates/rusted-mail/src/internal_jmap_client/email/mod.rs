@@ -16,9 +16,9 @@ pub mod parse;
 pub mod query;
 pub mod search_snippet;
 pub mod set;
-use ahash::AHashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::Visitor};
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
 use crate::internal_jmap_client::{
@@ -72,7 +72,7 @@ pub struct Email<State = Get> {
 
     #[serde(rename = "mailboxIds")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    mailbox_ids: Option<AHashMap<String, bool>>,
+    mailbox_ids: Option<HashMap<String, bool>>,
 
     #[serde(rename = "#mailboxIds")]
     #[serde(skip_deserializing)]
@@ -81,7 +81,7 @@ pub struct Email<State = Get> {
 
     #[serde(rename = "keywords")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    keywords: Option<AHashMap<String, bool>>,
+    keywords: Option<HashMap<String, bool>>,
 
     #[serde(rename = "size")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,7 +152,7 @@ pub struct Email<State = Get> {
 
     #[serde(rename = "bodyValues")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    body_values: Option<AHashMap<String, EmailBodyValue>>,
+    body_values: Option<HashMap<String, EmailBodyValue>>,
 
     #[serde(rename = "textBody")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,12 +176,12 @@ pub struct Email<State = Get> {
 
     #[serde(flatten)]
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
-    headers: AHashMap<Header, Option<HeaderValue>>,
+    headers: HashMap<Header, Option<HeaderValue>>,
 
     #[serde(flatten)]
     #[serde(skip_deserializing)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    patch: Option<AHashMap<String, bool>>,
+    patch: Option<HashMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,7 +239,7 @@ pub struct EmailBodyPart<State = Get> {
 
     #[serde(flatten)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    header: Option<AHashMap<Header, HeaderValue>>,
+    header: Option<HashMap<Header, HeaderValue>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

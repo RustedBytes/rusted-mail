@@ -9,8 +9,8 @@
  * except according to those terms.
  */
 
-use ahash::AHashMap;
 use serde::{Deserialize, de::Visitor};
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::internal_jmap_client::{
@@ -41,7 +41,7 @@ pub struct Response<T> {
     method_responses: Vec<T>,
 
     #[serde(rename = "createdIds")]
-    created_ids: Option<AHashMap<String, String>>,
+    created_ids: Option<HashMap<String, String>>,
 
     #[serde(rename = "sessionState")]
     session_state: String,
@@ -52,7 +52,7 @@ pub struct Response<T> {
 impl<T> Response<T> {
     pub fn new(
         method_responses: Vec<T>,
-        created_ids: Option<AHashMap<String, String>>,
+        created_ids: Option<HashMap<String, String>>,
         session_state: String,
         request_id: Option<String>,
     ) -> Self {

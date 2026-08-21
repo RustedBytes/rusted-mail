@@ -23,7 +23,6 @@ use crate::internal_jmap_client::{
 use super::Thread;
 
 impl Client {
-    #[maybe_async::maybe_async]
     pub async fn thread_get(
         &self,
         id: &str,
@@ -46,7 +45,6 @@ impl Request<'_> {
         .thread_get_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_get_thread(self) -> crate::internal_jmap_client::Result<ThreadGetResponse> {
         self.send_single().await
     }
@@ -59,7 +57,6 @@ impl Request<'_> {
         .changes_mut()
     }
 
-    #[maybe_async::maybe_async]
     pub async fn send_changes_thread(
         self,
     ) -> crate::internal_jmap_client::Result<ChangesResponse<Thread>> {
