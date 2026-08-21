@@ -464,9 +464,7 @@ class Pop3Session(_AsyncSession):
         options = options or BodyOptions()
         return _decode(
             Pop3Message,
-            await _json(
-                self._native.retrieve(sequence_number, options._as_native())
-            ),
+            await _json(self._native.retrieve(sequence_number, options._as_native())),
         )
 
     async def retrieve_raw(self, sequence_number: int) -> bytes:

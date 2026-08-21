@@ -75,9 +75,7 @@ class ModelTests(unittest.TestCase):
         account = Pop3AccountConfig(
             email="alice@example.com",
             credentials=PasswordCredentials("pop3-secret"),
-            server=Pop3ServerConfig(
-                "pop.example.com", tls_mode=Pop3TlsMode.START_TLS
-            ),
+            server=Pop3ServerConfig("pop.example.com", tls_mode=Pop3TlsMode.START_TLS),
             username="alice",
         )
         self.assertNotIn("pop3-secret", repr(account))
