@@ -132,26 +132,32 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64
             manylinux: "2_28"
+            container: quay.io/pypa/manylinux_2_28_x86_64:latest
             smoke_test: true
           - name: linux-aarch64
-            runner: ubuntu-22.04
+            # Build native ARM64 to avoid cross-link failures in native Rust dependencies.
+            runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: "2_28"
-            smoke_test: false
+            container: quay.io/pypa/manylinux_2_28_aarch64:latest
+            smoke_test: true
           - name: macos-x86_64
             runner: macos-15-intel
             target: x86_64
             manylinux: "off"
+            container: "off"
             smoke_test: true
           - name: macos-aarch64
             runner: macos-latest
             target: aarch64
             manylinux: "off"
+            container: "off"
             smoke_test: true
           - name: windows-x64
             runner: windows-latest
             target: x64
             manylinux: "off"
+            container: "off"
             smoke_test: true
 
     steps:
@@ -170,6 +176,7 @@ jobs:
           maturin-version: v1.13.3
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
+          container: ${{ matrix.platform.container }}
           args: --release --locked --compatibility pypi --out dist --manifest-path crates/rusted-mail-python/Cargo.toml
 
       - name: Smoke-test wheel
