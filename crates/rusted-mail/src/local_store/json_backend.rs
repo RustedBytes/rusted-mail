@@ -1,9 +1,11 @@
 //! Secure JSON snapshot file handling.
 
 use super::{
-    MailJniError, NEXT_TEMP_FILE_ID, OpenOptions, OpenOptionsExt, Ordering, Path, PathBuf,
-    StoreSnapshot, SystemTime, UNIX_EPOCH, Write, warn,
+    MailJniError, NEXT_TEMP_FILE_ID, OpenOptions, Ordering, Path, PathBuf, StoreSnapshot,
+    SystemTime, UNIX_EPOCH, Write, warn,
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn ensure_store_file(path: &Path) -> Result<(), MailJniError> {
     if let Some(parent) = path.parent() {

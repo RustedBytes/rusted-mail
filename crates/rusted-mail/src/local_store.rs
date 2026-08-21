@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "turso-native-sync")]
 use std::str::FromStr;

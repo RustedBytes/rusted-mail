@@ -138,6 +138,26 @@ jobs:
       - name: Android source compile
         run: ./gradlew :android:compileReleaseSources :android-turso-store:compileReleaseSources :android-turso-cloud:compileReleaseSources --no-daemon
 
+  windows-check:
+    name: Windows workspace check
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Check workspace on Windows
+        run: cargo check --locked --workspace --all-targets
+
   rust-feature-tests:
     name: Rust feature (${{ matrix.feature }})
     runs-on: ubuntu-latest
