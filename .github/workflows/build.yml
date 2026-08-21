@@ -6,7 +6,7 @@ on:
       - "*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -111,23 +111,100 @@ jobs:
           tar -czf "release-assets/rusted-mail-android-native-libs-${TAG_NAME}.tar.gz" \
             -C android/src/main jniLibs
 
-      - name: Upload AAR
+      - name: Upload Android release assets
         uses: actions/upload-artifact@v4
         with:
-          name: rusted-mail-android-aar
-          path: |
-            android/build/outputs/aar/*.aar
-            android/turso-store/build/outputs/aar/*.aar
-            android/turso-cloud/build/outputs/aar/*.aar
+          name: release-android
+          path: release-assets/*
+          if-no-files-found: error
 
-      - name: Upload native libraries
+  python-wheels:
+    name: Python wheel (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    needs: rust
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64
+            manylinux: "2_28"
+            smoke_test: true
+          - name: linux-aarch64
+            runner: ubuntu-22.04
+            target: aarch64
+            manylinux: "2_28"
+            smoke_test: false
+          - name: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64
+            manylinux: "off"
+            smoke_test: true
+          - name: macos-aarch64
+            runner: macos-latest
+            target: aarch64
+            manylinux: "off"
+            smoke_test: true
+          - name: windows-x64
+            runner: windows-latest
+            target: x64
+            manylinux: "off"
+            smoke_test: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Build ABI3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          maturin-version: v1.13.3
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          args: --release --locked --compatibility pypi --out dist --manifest-path crates/rusted-mail-python/Cargo.toml
+
+      - name: Smoke-test wheel
+        if: matrix.platform.smoke_test
+        shell: bash
+        run: |
+          python -m pip install dist/*.whl
+          python -c "import rusted_mail; print(rusted_mail.__name__)"
+
+      - name: Upload Python wheel
         uses: actions/upload-artifact@v4
         with:
-          name: rusted-mail-android-native-libs
-          path: android/src/main/jniLibs/**/*.so
+          name: release-python-${{ matrix.platform.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - android
+      - python-wheels
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: release-assets/*
           fail_on_unmatched_files: true
