@@ -427,16 +427,19 @@ fn turso_store_config_validation_reports_specific_errors() {
         .unwrap_err();
         assert!(empty_token.to_string().contains("authToken"));
 
-        let feature_disabled = set_runtime_config(format!(
+        let feature_validation = set_runtime_config(format!(
             r#"{{
                 "localStoreBackend":"tursoCloudSync",
-                "tursoStore":{{"path":{},"cloud":{{"remoteUrl":"libsql://example.turso.io","authToken":"token","remoteEncryptionKeyBase64":"key"}}}}
+                "tursoStore":{{"path":{},"cloud":{{"remoteUrl":"libsql://example.turso.io","authToken":"token","remoteEncryptionKeyBase64":"key","remoteEncryptionCipher":"rot13"}}}}
             }}"#,
             serde_json::to_string(&path.to_string_lossy()).unwrap()
         ))
         .await
         .unwrap_err();
-        assert!(feature_disabled.to_string().contains("turso-native-sync"));
+        #[cfg(not(feature = "turso-native-sync"))]
+        assert!(feature_validation.to_string().contains("turso-native-sync"));
+        #[cfg(feature = "turso-native-sync")]
+        assert!(feature_validation.to_string().contains("unknown cipher"));
 
         set_runtime_config("{}".to_string()).await.unwrap();
         remove_turso_files(&path);
@@ -562,4 +565,3 @@ fn turso_cloud_credential_sync_requires_remote_encryption_config() {
         remove_turso_files(&path);
     });
 }
-
