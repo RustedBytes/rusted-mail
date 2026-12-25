@@ -1,4 +1,6 @@
-// IMAP session: mailbox.\n\n#[tokio::test]
+// IMAP session: mailbox.
+
+#[tokio::test]
 async fn test_session_select() {
     let (client_io, mut server_io) = duplex(1024);
     let session = auth_session(client_io);

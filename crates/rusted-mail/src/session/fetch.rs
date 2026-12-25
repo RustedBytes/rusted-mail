@@ -4,10 +4,10 @@ use super::{
     AttachmentChunk, AttachmentChunkRequest, AttachmentData, BodyOptions,
     CryptoVerificationOptions, FetchQuery, FetchResult, MailJniError, MailSession, MessageBody,
     MessageSummary, RuntimeConfig, SummaryPreviewStrategy, apply_crypto_revocation_policy,
-    attachment_chunk_from_raw, attachment_from_raw, body_from_raw_with_options,
-    bootstrap_crypto_trust_candidates, cache_body, cache_summaries, debug,
-    effective_crypto_verification_options, ensure_attachment_size, ensure_message_size, info,
-    inspect_raw_message_crypto, map_imap_error, reconnect_locked, runtime_config,
+    attachment_chunk_from_raw, attachment_from_raw, attachment_source_message,
+    body_from_raw_with_options, bootstrap_crypto_trust_candidates, cache_body, cache_summaries,
+    debug, effective_crypto_verification_options, ensure_attachment_size, ensure_message_size,
+    info, inspect_raw_message_crypto, map_imap_error, reconnect_locked, runtime_config,
     select_mailbox_locked, selected_mut, sender_policy_identities, should_retry_read_error,
     summary_from_fetch, validate_uid_set, warn, with_session,
 };
@@ -386,7 +386,8 @@ pub async fn fetch_attachment(
             options.mark_seen,
         )
         .await?;
-        let attachment = attachment_from_raw(uid, &body, index)?;
+        let message = attachment_source_message(&body, options.crypto_decryption.as_ref())?;
+        let attachment = attachment_from_raw(uid, &message, index)?;
         ensure_attachment_size(attachment.size, config.effective_max_attachment_bytes())?;
         info!(
             session_id,
@@ -428,7 +429,9 @@ pub async fn fetch_attachment_chunk(
             request.mark_seen,
         )
         .await?;
-        let chunk = attachment_chunk_from_raw(uid, &body, index, request.offset, request.length)?;
+        let message = attachment_source_message(&body, request.crypto_decryption.as_ref())?;
+        let chunk =
+            attachment_chunk_from_raw(uid, &message, index, request.offset, request.length)?;
         info!(
             session_id,
             uid,

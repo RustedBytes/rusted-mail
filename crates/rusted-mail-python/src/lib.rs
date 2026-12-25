@@ -477,7 +477,11 @@ fn seconds(value: f64) -> PyResult<Duration> {
             "timeout_seconds must be finite and greater than zero".to_string(),
         )));
     }
-    Ok(Duration::from_secs_f64(value))
+    Duration::try_from_secs_f64(value).map_err(|_| {
+        py_error(Error::InvalidRequest(
+            "timeout_seconds is too large".to_string(),
+        ))
+    })
 }
 
 #[pyclass(name = "MailEngine", skip_from_py_object)]
@@ -1602,6 +1606,7 @@ mod tests {
         Python::attach(|_| {
             assert!(seconds(0.0).is_err());
             assert!(seconds(f64::NAN).is_err());
+            assert!(seconds(1e20).is_err());
             assert_eq!(seconds(1.5).unwrap(), Duration::from_millis(1_500));
         });
     }

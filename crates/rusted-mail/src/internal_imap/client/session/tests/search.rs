@@ -1,4 +1,6 @@
-// IMAP session: search.\n\n#[tokio::test]
+// IMAP session: search.
+
+#[tokio::test]
 async fn test_session_search() {
     let (client_io, mut server_io) = duplex(1024);
     let mut session = selected_session(client_io);
@@ -159,3 +161,35 @@ async fn test_session_run_search_multiple_events() {
     assert_eq!(task.await.unwrap().unwrap(), vec![1, 2, 3, 4]);
 }
 
+
+#[tokio::test]
+async fn test_search_accepts_modseq_suffix() {
+    let (client_io, mut server_io) = duplex(1024);
+    let mut session = selected_session(client_io);
+    let server = async {
+        let command = read_command(&mut server_io).await;
+        let tag = command.split_whitespace().next().unwrap();
+        let reply = format!("* SEARCH 2 5 (MODSEQ 917162500)\r\n{tag} OK done\r\n");
+        server_io.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(session.uid_search_raw("MODSEQ 620162338"), server);
+    assert_eq!(result.unwrap(), [2, 5]);
+}
+
+#[tokio::test]
+async fn test_non_ascii_search_is_sent_as_literal() {
+    let (client_io, mut server_io) = duplex(1024);
+    let mut session = selected_session(client_io);
+    let server = async {
+        let command = read_command(&mut server_io).await;
+        assert_eq!(command, "A0001 UID SEARCH CHARSET UTF-8 SUBJECT {12}\r\n");
+        server_io.write_all(b"+ go ahead\r\n").await.unwrap();
+        assert_eq!(read_command(&mut server_io).await, "привіт\r\n");
+        server_io
+            .write_all(b"* SEARCH 4\r\nA0001 OK done\r\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(session.uid_search(SearchQuery::subject("привіт")), server);
+    assert_eq!(result.unwrap(), [4]);
+}

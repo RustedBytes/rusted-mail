@@ -386,6 +386,12 @@ mod tests {
     }
 
     #[test]
+    fn reqwest_dns_policy_rejects_ipv4_mapped_private_addresses() {
+        let mapped = ["::ffff:127.0.0.1".parse().unwrap()];
+        assert!(resolved_socket_addrs("example.test", mapped, false, &[]).is_err());
+    }
+
+    #[test]
     fn reqwest_dns_policy_allows_restricted_resolved_ips_when_explicitly_enabled() {
         let addrs = resolved_socket_addrs(
             "private.example.test",

@@ -110,7 +110,22 @@ pub struct JmapEmailQueryRequest {
     pub sort: Vec<JmapEmailSort>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// Ordering and paging options, sent in the same JSON object as
+/// [`JmapEmailQueryRequest`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailQueryOptions {
+    /// Reverses every requested sort property.
+    #[serde(default)]
+    pub descending: bool,
+    pub position: Option<i32>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub calculate_total: bool,
+}
+
+/// Sort property for JMAP email queries.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JmapEmailSort {
     ReceivedAt,

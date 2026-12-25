@@ -110,112 +110,62 @@ pub(super) fn is_entity_header(name: &str) -> bool {
     )
 }
 
-pub(super) fn extract_detached_signature(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (headers, body) = split_headers_body(raw);
-    let headers_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
-    if is_smime_detached_signed_headers(&headers_text) {
-        let boundary = boundary_from_headers(headers)?;
-        let parts = multipart_parts(body, &boundary);
-        if parts.len() < 2 {
-            return None;
-        }
-        let signed_data = strip_one_trailing_crlf(parts[0]).to_vec();
-        let signature_b64 = String::from_utf8_lossy(part_body(parts[1]))
-            .chars()
-            .filter(|value| !value.is_whitespace())
-            .collect::<String>();
-        let signature_der = base64::engine::general_purpose::STANDARD
-            .decode(signature_b64.as_bytes())
-            .ok()?;
-        return Some((signed_data, signature_der));
-    }
+const SIGNATURE_PROTOCOLS: &[&str] = &[
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+];
 
-    if headers_text.contains("content-type: multipart/")
-        && let Some(boundary) = boundary_from_headers(headers)
-    {
-        for part in multipart_parts(body, &boundary) {
-            if let Some(signature) = extract_detached_signature(part) {
-                return Some(signature);
-            }
-        }
-    }
-
-    None
+pub(super) fn extract_signed_entity(
+    raw: &[u8],
+    message: &mail_parser::Message<'_>,
+) -> Option<mime_tree::SignedEntity> {
+    mime_tree::detached_signature(raw, message, SIGNATURE_PROTOCOLS)
+        .and_then(|mut entity| {
+            entity.signature = cms_der(entity.signature)?;
+            Some(entity)
+        })
+        .or_else(|| extract_opaque_signed_data(message))
 }
 
-pub(super) fn extract_opaque_signed_data(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (headers, body) = split_headers_body(raw);
-    let headers_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
-    if is_smime_opaque_signed_headers(&headers_text) {
-        let encoded = String::from_utf8_lossy(body)
-            .chars()
-            .filter(|value| !value.is_whitespace())
-            .collect::<String>();
-        let signature_der = base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .ok()?;
-        return opaque_signed_data_to_detached(&signature_der);
-    }
-
-    if headers_text.contains("content-type: multipart/")
-        && let Some(boundary) = boundary_from_headers(headers)
-    {
-        for part in multipart_parts(body, &boundary) {
-            if let Some(signature) = extract_opaque_signed_data(part) {
-                return Some(signature);
-            }
-        }
-    }
-
-    None
+pub(super) fn extract_opaque_signed_data(
+    message: &mail_parser::Message<'_>,
+) -> Option<mime_tree::SignedEntity> {
+    let (body, covers_message) = mime_tree::pkcs7_mime(message, &["signed-data"])?;
+    let (signed_content, signature) = opaque_signed_data_to_detached(&cms_der(body)?)?;
+    Some(mime_tree::SignedEntity {
+        signed_content,
+        signature,
+        covers_message,
+    })
 }
 
 pub(super) fn extract_enveloped_data(raw: &[u8]) -> Option<Vec<u8>> {
-    let (headers, body) = split_headers_body(raw);
-    let headers_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
-    if is_smime_enveloped_headers(&headers_text) {
-        let encoded = String::from_utf8_lossy(body)
-            .chars()
-            .filter(|value| !value.is_whitespace())
-            .collect::<String>();
-        return base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .ok();
+    let message = mime_tree::parse(raw)?;
+    let (body, _) = mime_tree::pkcs7_mime(&message, &["enveloped-data", "authenveloped-data"])?;
+    cms_der(body)
+}
+
+/// Returns CMS bytes, also accepting base64 text whose transfer encoding was
+/// not declared.
+fn cms_der(body: Vec<u8>) -> Option<Vec<u8>> {
+    const DER_SEQUENCE: u8 = 0x30;
+    if body.first() == Some(&DER_SEQUENCE) {
+        return Some(body);
     }
-
-    if headers_text.contains("content-type: multipart/")
-        && let Some(boundary) = boundary_from_headers(headers)
-    {
-        for part in multipart_parts(body, &boundary) {
-            if let Some(enveloped) = extract_enveloped_data(part) {
-                return Some(enveloped);
-            }
-        }
-    }
-
-    None
+    let encoded: Vec<u8> = body
+        .into_iter()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
 }
 
-pub(super) fn is_smime_enveloped_headers(headers: &str) -> bool {
-    (headers.contains("application/pkcs7-mime") || headers.contains("application/x-pkcs7-mime"))
-        && (headers.contains("smime-type=enveloped-data")
-            || headers.contains("smime-type=\"enveloped-data\"")
-            || headers.contains("smime-type=authenveloped-data")
-            || headers.contains("smime-type=\"authenveloped-data\""))
-}
-
-pub(super) fn is_smime_detached_signed_headers(headers: &str) -> bool {
-    headers.contains("content-type: multipart/signed")
-        && (headers.contains("protocol=\"application/pkcs7-signature\"")
-            || headers.contains("protocol=application/pkcs7-signature")
-            || headers.contains("protocol=\"application/x-pkcs7-signature\"")
-            || headers.contains("protocol=application/x-pkcs7-signature"))
-}
-
-pub(super) fn is_smime_opaque_signed_headers(headers: &str) -> bool {
-    (headers.contains("application/pkcs7-mime") || headers.contains("application/x-pkcs7-mime"))
-        && (headers.contains("smime-type=signed-data")
-            || headers.contains("smime-type=\"signed-data\""))
+/// AES-CBC `EnvelopedData` carries no integrity check, unlike
+/// `AuthEnvelopedData` (RFC 8551 section 6).
+pub(super) fn is_unauthenticated_encryption(enveloped_der: &[u8]) -> bool {
+    ContentInfo::from_der(enveloped_der)
+        .is_ok_and(|content_info| content_info.content_type == ID_ENVELOPED_DATA)
 }
 
 pub(super) fn decrypted_status(plain: &[u8]) -> MessageCryptoStatus {
@@ -278,68 +228,6 @@ pub(super) fn opaque_signed_data_to_detached(signature_der: &[u8]) -> Option<(Ve
     };
     let detached_signature_der = detached_content_info.to_der().ok()?;
     Some((signed_content, detached_signature_der))
-}
-
-pub(super) fn boundary_from_headers(headers: &[u8]) -> Option<String> {
-    let value = String::from_utf8_lossy(headers)
-        .replace("\r\n ", " ")
-        .replace("\r\n\t", " ")
-        .replace('\n', " ");
-    let lower = value.to_ascii_lowercase();
-    let start = lower.find("boundary=")? + "boundary=".len();
-    let rest = &value[start..];
-    if let Some(rest) = rest.strip_prefix('"') {
-        Some(rest.split('"').next()?.to_string())
-    } else {
-        Some(
-            rest.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .trim_matches('"')
-                .to_string(),
-        )
-    }
-}
-
-pub(super) fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-    let marker = format!("--{boundary}").into_bytes();
-    let mut parts = Vec::new();
-    let Some(mut cursor) = find_bytes(body, &marker).map(|index| index + marker.len()) else {
-        return parts;
-    };
-
-    loop {
-        if body.get(cursor..cursor + 2) == Some(b"--") {
-            break;
-        }
-        if body.get(cursor..cursor + 2) == Some(b"\r\n") {
-            cursor += 2;
-        } else if body.get(cursor..cursor + 1) == Some(b"\n") {
-            cursor += 1;
-        }
-        let Some(next) = find_bytes(&body[cursor..], &marker).map(|index| cursor + index) else {
-            break;
-        };
-        parts.push(&body[cursor..next]);
-        cursor = next + marker.len();
-    }
-    parts
-}
-
-pub(super) fn part_body(part: &[u8]) -> &[u8] {
-    let (_, body) = split_headers_body(part);
-    strip_one_trailing_crlf(body)
-}
-
-pub(super) fn strip_one_trailing_crlf(bytes: &[u8]) -> &[u8] {
-    if bytes.ends_with(b"\r\n") {
-        &bytes[..bytes.len() - 2]
-    } else if bytes.ends_with(b"\n") {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
-    }
 }
 
 pub(super) fn wrap_base64(value: &str, width: usize) -> String {

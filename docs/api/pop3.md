@@ -51,6 +51,9 @@ The server commits marked deletions only after a successful `close()`/QUIT.
 Call `reset()` before closing to clear every deletion mark made in the current
 session.
 
+After a timeout, a cancelled call, or an oversized reply the session is unusable
+and later calls fail: open a new one. Pending deletions are not committed then.
+
 POP3 currently supports USER/PASS credentials. OAuth credentials fail with the
 stable `UNSUPPORTED_AUTH` error code. `Pop3Client` is intentionally separate
 from `MailManager`, whose synchronization model is mailbox-oriented and backed

@@ -10,7 +10,7 @@
  */
 
 use crate::internal_jmap_client::{
-    Get, Method, Set,
+    Get, Method, Set, URI,
     client::Client,
     core::{
         changes::{ChangesRequest, ChangesResponse},
@@ -25,6 +25,10 @@ use crate::internal_jmap_client::{
 };
 
 use super::{Mailbox, Property, Role};
+use std::collections::{HashMap, HashSet};
+
+/// `maxObjectsInGet` assumed when the server does not advertise one.
+const DEFAULT_MAX_OBJECTS_IN_GET: usize = 100;
 
 impl Client {
     pub async fn mailbox_create(
@@ -94,6 +98,7 @@ impl Client {
         acl: impl IntoIterator<Item = ACL>,
     ) -> crate::internal_jmap_client::Result<Option<Mailbox>> {
         let mut request = self.build();
+        request.add_capability(URI::Principals);
         request.set_mailbox().update(id).acl(account_id, acl);
         request
             .send_single::<MailboxSetResponse>()
@@ -161,6 +166,67 @@ impl Client {
             .send_single::<MailboxGetResponse>()
             .await
             .map(|mut r| r.take_list().pop())
+    }
+
+    /// Fetches several mailboxes, batched to the server's `maxObjectsInGet`.
+    ///
+    /// Results follow the order of `ids`; mailboxes that no longer exist are skipped.
+    pub async fn mailbox_get_many(
+        &self,
+        ids: &[String],
+    ) -> crate::internal_jmap_client::Result<Vec<Mailbox>> {
+        let batch_size = self
+            .session()
+            .core_capabilities()
+            .map_or(DEFAULT_MAX_OBJECTS_IN_GET, |core| core.max_objects_in_get())
+            .max(1);
+        let mut found = HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(batch_size) {
+            let mut request = self.build();
+            request.get_mailbox().ids(batch);
+            for mailbox in request
+                .send_single::<MailboxGetResponse>()
+                .await?
+                .take_list()
+            {
+                if let Some(id) = mailbox.id().map(ToOwned::to_owned) {
+                    found.insert(id, mailbox);
+                }
+            }
+        }
+        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+    }
+
+    /// Runs a mailbox query to completion, following server-imposed limits.
+    pub async fn mailbox_query_all(
+        &self,
+        filter: Option<Filter<super::query::Filter>>,
+        sort: Option<Vec<Comparator<super::query::Comparator>>>,
+    ) -> crate::internal_jmap_client::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        loop {
+            let mut request = self.build();
+            let query = request.query_mailbox();
+            if let Some(filter) = filter.clone() {
+                query.filter(filter);
+            }
+            if let Some(sort) = sort.clone() {
+                query.sort(sort);
+            }
+            if !ids.is_empty() {
+                query.position(i32::try_from(ids.len()).unwrap_or(i32::MAX));
+            }
+            let mut response = request.send_single::<QueryResponse>().await?;
+            let page = response.take_ids();
+            // The server only reports a limit it imposed itself.
+            let truncated = response.limit().is_some_and(|limit| page.len() >= limit);
+            let known = ids.len();
+            ids.extend(page.into_iter().filter(|id| seen.insert(id.clone())));
+            if !truncated || ids.len() == known {
+                return Ok(ids);
+            }
+        }
     }
 
     pub async fn mailbox_query(

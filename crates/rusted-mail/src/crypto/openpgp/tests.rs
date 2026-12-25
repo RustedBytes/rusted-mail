@@ -4,6 +4,10 @@ use super::*;
 use sequoia_openpgp::cert::prelude::CertBuilder;
 use sequoia_openpgp::serialize::SerializeInto;
 
+fn verify_status(raw: &[u8], verification: &CryptoVerificationOptions) -> MessageCryptoStatus {
+    verify_raw(raw, verification).status
+}
+
 fn raw_message() -> Vec<u8> {
     b"From: sender@example.com\r\nTo: recipient@example.com\r\nSubject: Crypto\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n".to_vec()
 }
@@ -107,7 +111,7 @@ fn signs_pgp_mime_and_verifies_with_supplied_cert() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
     assert_eq!(status.signature_status, CryptoSignatureStatus::Valid);
     assert!(
         status
@@ -126,7 +130,7 @@ fn verifies_pgp_mime_attached_as_nested_part() {
 
     assert!(contains_signed_message(&wrapped));
 
-    let status = verify_raw(
+    let verified = verify_raw(
         &wrapped,
         &CryptoVerificationOptions {
             materials: vec![public],
@@ -138,7 +142,11 @@ fn verifies_pgp_mime_attached_as_nested_part() {
         },
     );
 
-    assert_eq!(status.signature_status, CryptoSignatureStatus::Valid);
+    assert_eq!(
+        verified.status.signature_status,
+        CryptoSignatureStatus::Valid
+    );
+    assert!(!verified.covers_message);
 }
 
 #[test]
@@ -155,7 +163,7 @@ fn reports_unknown_key_for_valid_signature_without_matching_cert() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
     assert_eq!(status.signature_status, CryptoSignatureStatus::UnknownKey);
 }
 
@@ -174,7 +182,7 @@ fn reports_invalid_for_tampered_pgp_mime_signature() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected, &verification);
+    let status = verify_status(&protected, &verification);
 
     assert_eq!(status.signature_status, CryptoSignatureStatus::Invalid);
 }
@@ -194,7 +202,7 @@ fn signs_pgp_mime_with_encrypted_private_key_material() {
     };
     let protected = protect(raw_message(), &crypto).expect("sign encrypted-key message");
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![public],
@@ -302,6 +310,7 @@ fn decrypts_pgp_mime_attached_as_nested_part() {
         &CryptoDecryptionOptions {
             materials: vec![private],
         },
+        None,
     )
     .expect("decrypt nested OpenPGP message");
 

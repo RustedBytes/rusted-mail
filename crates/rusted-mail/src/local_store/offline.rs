@@ -1,5 +1,7 @@
 //! Offline operation queueing, status transitions, and local projection.
 
+use std::collections::HashSet;
+
 use super::{
     LocalMailboxState, LocalMessageRecord, MailJniError, NEXT_OPERATION_ID, OfflineOperation,
     OfflineOperationKind, OfflineOperationRequest, OfflineOperationStatus, Ordering, StoreSnapshot,
@@ -18,7 +20,7 @@ pub(crate) async fn enqueue_offline_operation(
     update_locked_snapshot(&backend, move |snapshot| {
         let now = now_ms();
         let operation = OfflineOperation {
-            id: next_operation_id(),
+            id: next_operation_id(snapshot),
             account_id: request.account_id,
             kind: request.kind,
             mailbox: request.mailbox,
@@ -94,6 +96,46 @@ pub(crate) async fn mark_operation_applied(id: i64) -> Result<(), MailJniError> 
     update_operation(id, OfflineOperationStatus::Applied, None).await
 }
 
+/// Records a recoverable replay failure while leaving the operation queued.
+pub(crate) async fn mark_operation_retryable(id: i64, error: String) -> Result<(), MailJniError> {
+    update_operation(id, OfflineOperationStatus::Pending, Some(error)).await
+}
+
+/// A mailbox mod-sequence advanced by replaying one of our own operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModSeqAdvance {
+    pub(crate) mailbox: String,
+    pub(crate) before: u64,
+    pub(crate) after: u64,
+}
+
+/// Moves pending operations based on `before` to `after`, so that replaying one
+/// queued operation does not make its successors look conflicted.
+pub(crate) async fn advance_pending_mod_seqs(
+    account_id: &str,
+    advances: &[ModSeqAdvance],
+) -> Result<(), MailJniError> {
+    let backend = active_store().await?;
+    update_locked_snapshot(&backend, |snapshot| {
+        for operation in snapshot.operations.iter_mut().filter(|operation| {
+            operation.account_id == account_id
+                && operation.status == OfflineOperationStatus::Pending
+        }) {
+            advance_base_mod_seq(operation, advances);
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) fn advance_base_mod_seq(operation: &mut OfflineOperation, advances: &[ModSeqAdvance]) {
+    if let Some(advance) = advances.iter().find(|advance| {
+        advance.mailbox == operation.mailbox && operation.base_mod_seq == Some(advance.before)
+    }) {
+        operation.base_mod_seq = Some(advance.after);
+    }
+}
+
 pub(crate) async fn mark_operation_conflicted(id: i64, error: String) -> Result<(), MailJniError> {
     update_operation(id, OfflineOperationStatus::Conflicted, Some(error)).await
 }
@@ -149,10 +191,33 @@ pub(super) fn apply_local_projection(snapshot: &mut StoreSnapshot, operation: &O
             else {
                 return;
             };
-            for message in matching_uid_set(snapshot, operation, uid_set) {
-                message.mailbox.clone_from(target);
-                message.updated_at_ms = now_ms();
+            if *target == operation.mailbox {
+                return;
             }
+            // The server assigns a new UID on MOVE. Until the target is synced, the
+            // old UID must not shadow a different message already cached there.
+            let occupied: HashSet<u32> = snapshot
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.account_id == operation.account_id && message.mailbox == *target
+                })
+                .map(|message| message.uid)
+                .collect();
+            let mut collided = HashSet::new();
+            for message in matching_uid_set(snapshot, operation, uid_set) {
+                if occupied.contains(&message.uid) {
+                    collided.insert(message.uid);
+                } else {
+                    message.mailbox.clone_from(target);
+                    message.updated_at_ms = now_ms();
+                }
+            }
+            snapshot.messages.retain(|message| {
+                message.account_id != operation.account_id
+                    || message.mailbox != operation.mailbox
+                    || !collided.contains(&message.uid)
+            });
         }
         OfflineOperationKind::Delete => {
             let Some(uid_set) = &operation.uid_set else {
@@ -322,6 +387,16 @@ fn require_uid_set(request: &OfflineOperationRequest) -> Result<(), MailJniError
     expand_uid_set_values(uid_set).map(|_| ())
 }
 
-fn next_operation_id() -> i64 {
-    NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+/// Allocates an ID above every stored operation, including ones that arrived
+/// through store synchronization. Callers hold the store lock.
+fn next_operation_id(snapshot: &StoreSnapshot) -> i64 {
+    let id = snapshot
+        .operations
+        .iter()
+        .map(|operation| operation.id.saturating_add(1))
+        .max()
+        .unwrap_or(1)
+        .max(NEXT_OPERATION_ID.load(Ordering::Relaxed));
+    NEXT_OPERATION_ID.store(id.saturating_add(1), Ordering::Relaxed);
+    id
 }

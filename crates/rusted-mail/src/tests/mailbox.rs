@@ -350,3 +350,69 @@ fn flag_mapping_accepts_system_and_custom_flags() {
     );
 }
 
+
+#[test]
+fn parses_atom_literal_and_nil_delimiter_mailbox_names() {
+    let raw = b"* LIST (\\HasNoChildren) \".\" INBOX\r\n\
+        * LIST (\\Trash) \"/\" Trash\r\n\
+        * LIST () NIL \"No (delimiter)\"\r\n\
+        * LIST () \"\\\\\" \"a\\\\\\\"b\"\r\n\
+        * LIST () \"/\" {9}\r\nlit \"x\" y\r\n\
+        * LIST () \"/\" Last\r\n";
+    let parsed: Vec<_> = parse_mailbox_list(raw)
+        .into_iter()
+        .map(|mailbox| (mailbox.delimiter, mailbox.name))
+        .collect();
+    let expected = [
+        (Some("."), "INBOX"),
+        (Some("/"), "Trash"),
+        (None, "No (delimiter)"),
+        (Some("\\"), "a\\\"b"),
+        (Some("/"), "lit \"x\" y"),
+        (Some("/"), "Last"),
+    ]
+    .map(|(delimiter, name)| (delimiter.map(ToOwned::to_owned), name.to_string()));
+    assert_eq!(parsed, expected);
+    assert_eq!(
+        special_folders(&parse_mailbox_list(raw)).trash.as_deref(),
+        Some("Trash")
+    );
+}
+
+#[test]
+fn mailbox_status_ignores_parentheses_in_names() {
+    let stats = parse_mailbox_status(
+        b"* STATUS \"Work (old)\" (UIDVALIDITY 9 HIGHESTMODSEQ 7011231777)\r\n",
+        "Work (old)",
+    );
+    assert_eq!(stats.mailbox, "Work (old)");
+    assert_eq!(stats.uid_validity, Some(9));
+    assert_eq!(stats.highest_mod_seq, Some(7_011_231_777));
+}
+
+#[test]
+fn flags_and_search_text_cannot_inject_commands() {
+    for flag in ["\\Seen", "seen", "$Important", " $Label1 "] {
+        assert!(crate::mail::validate_flag(flag).is_ok(), "{flag}");
+    }
+    for flag in ["", "\\", "x)\r\nZ1 DELETE Archive", "a b", "a(b", "мітка"] {
+        assert!(crate::mail::validate_flag(flag).is_err(), "{flag}");
+    }
+
+    let request = |field: &str, value: &str| {
+        let json = serde_json::json!({ field: value }).to_string();
+        let request: crate::models::SearchRequest = serde_json::from_str(&json).unwrap();
+        crate::mail::search_query_from_request(&request)
+    };
+    for field in ["query", "from", "to", "subject", "body", "text"] {
+        assert!(request(field, "a\"\r\nZ1 DELETE \"Archive").is_err());
+        assert!(request(field, "a\" DELETED \"").unwrap().build().ends_with(r#""a\" DELETED \"""#));
+    }
+}
+
+#[test]
+fn uid_lists_are_compacted_into_ranges() {
+    let compact = crate::mail::compact_uid_set;
+    assert_eq!(compact(vec![9, 3, 1, 2, 3, u32::MAX]), "1:3,9,4294967295");
+    assert_eq!(compact(Vec::new()), "");
+}

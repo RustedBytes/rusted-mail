@@ -89,6 +89,29 @@ struct CryptoRevocationUpdate {
     hard_failure: Option<String>,
 }
 
+impl CryptoRevocationUpdate {
+    /// Applies a fresh or cached status. Under `HARD_FAIL` only a positive
+    /// answer is acceptable: a status that could not be determined must not
+    /// pass (RFC 5280 section 6.3.3 calls it UNDETERMINED).
+    fn apply(
+        &mut self,
+        status: CryptoRevocationStatus,
+        error: Option<&str>,
+        policy: &CryptoTrustPolicy,
+    ) {
+        if status == CryptoRevocationStatus::Revoked {
+            self.revoked = true;
+        } else if status != CryptoRevocationStatus::Good
+            && policy.revocation == CryptoRevocationMode::HardFail
+        {
+            self.hard_failure = Some(error.map_or_else(
+                || format!("revocation status could not be determined ({status:?})"),
+                ToString::to_string,
+            ));
+        }
+    }
+}
+
 async fn refresh_crypto_revocation_records(
     records: Vec<CryptoTrustRecord>,
     policy: &CryptoTrustPolicy,
@@ -115,7 +138,11 @@ async fn refresh_crypto_revocation_record(
         .revocation_next_check_at_ms
         .is_some_and(|next| next > now)
     {
-        update.revoked |= record.revocation_status == CryptoRevocationStatus::Revoked;
+        update.apply(
+            record.revocation_status,
+            record.revocation_error.as_deref(),
+            policy,
+        );
         return;
     }
 
@@ -139,8 +166,8 @@ fn apply_revocation_fetch_success(
     record.revocation_error = None;
     if status == CryptoRevocationStatus::Revoked {
         record.decision = CryptoTrustDecision::Revoked;
-        update.revoked = true;
     }
+    update.apply(status, None, policy);
 }
 
 fn apply_revocation_fetch_error(
@@ -154,9 +181,11 @@ fn apply_revocation_fetch_error(
     record.revocation_checked_at_ms = Some(now);
     record.revocation_next_check_at_ms = Some(now.saturating_add(policy.cache_ttl_ms));
     record.revocation_error = Some(error.to_string());
-    if policy.revocation == CryptoRevocationMode::HardFail {
-        update.hard_failure = Some(error.to_string());
-    }
+    update.apply(
+        record.revocation_status,
+        record.revocation_error.as_deref(),
+        policy,
+    );
 }
 
 fn apply_crypto_revocation_result(
@@ -197,20 +226,157 @@ async fn fetch_revocation_status(
         .send()
         .await
         .map_err(|error| MailJniError::Network(error.to_string()))?;
+    if !response.status().is_success() {
+        return Err(MailJniError::Network(format!(
+            "revocation HTTP status {}",
+            response.status()
+        )));
+    }
     let body =
         limited_response_bytes(response, MAX_REVOCATION_RESPONSE_BYTES, "revocation body").await?;
     Ok(parse_revocation_response(&body))
 }
 
+/// Classifies a plain-text status such as `good` or `revoked certificate`.
+///
+/// DER and PEM encoded OCSP responses and CRLs are not parsed. They are
+/// `Unsupported`, as is any other document that merely contains these words.
 pub(crate) fn parse_revocation_response(body: &[u8]) -> CryptoRevocationStatus {
-    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    if text.contains("revoked") {
+    let Some(text) = std::str::from_utf8(body)
+        .ok()
+        .map(|text| text.trim().to_ascii_lowercase())
+        .filter(|text| !text.contains(|ch: char| ch == '<' || ch == '-' || is_binary(ch)))
+    else {
+        return CryptoRevocationStatus::Unsupported;
+    };
+    let words: Vec<&str> = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |word: &str| words.contains(&word);
+    if has("revoked") {
         CryptoRevocationStatus::Revoked
-    } else if text.contains("good") || text.contains("valid") {
-        CryptoRevocationStatus::Good
-    } else if text.contains("unknown") {
+    } else if has("unknown") {
         CryptoRevocationStatus::Unknown
+    } else if (has("good") || has("valid")) && !has("not") && !has("no") {
+        CryptoRevocationStatus::Good
     } else {
         CryptoRevocationStatus::Unsupported
+    }
+}
+
+fn is_binary(ch: char) -> bool {
+    ch.is_control() && !ch.is_ascii_whitespace()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CryptoSignatureStatus, CryptoTrustRecordKind, CryptoTrustScope};
+
+    const NOW: u64 = 1_000;
+
+    fn policy(revocation: CryptoRevocationMode) -> CryptoTrustPolicy {
+        CryptoTrustPolicy {
+            revocation,
+            ..super::super::records::default_crypto_trust_policy("me@example.com".to_string())
+        }
+    }
+
+    fn record(status: CryptoRevocationStatus, next_check_at_ms: Option<u64>) -> CryptoTrustRecord {
+        CryptoTrustRecord {
+            id: "ocsp-alice".to_string(),
+            account_id: "me@example.com".to_string(),
+            scope: CryptoTrustScope::Account,
+            scope_value: "me@example.com".to_string(),
+            protocol: Some(CryptoProtocol::Smime),
+            kind: CryptoTrustRecordKind::Signer,
+            material: None,
+            signer_ids: vec!["sha256:alice".to_string()],
+            issuer_serial_ids: Vec::new(),
+            decision: CryptoTrustDecision::Pending,
+            source: CryptoTrustSource::Ocsp,
+            source_uri: None,
+            source_header: None,
+            confidence: None,
+            revocation_status: status,
+            revocation_checked_at_ms: None,
+            revocation_next_check_at_ms: next_check_at_ms,
+            revocation_error: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            supersedes_record_id: None,
+            superseded_by_record_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    async fn policy_status_after_refresh(
+        mode: CryptoRevocationMode,
+        record: CryptoTrustRecord,
+    ) -> CryptoPolicyStatus {
+        let update = refresh_crypto_revocation_records(vec![record], &policy(mode), NOW).await;
+        let mut crypto = MessageCryptoStatus {
+            signature_status: CryptoSignatureStatus::Valid,
+            policy_status: CryptoPolicyStatus::Satisfied,
+            ..MessageCryptoStatus::default()
+        };
+        apply_crypto_revocation_result(&mut crypto, update.revoked, update.hard_failure);
+        crypto.policy_status
+    }
+
+    #[tokio::test]
+    async fn hard_fail_accepts_only_a_good_status() {
+        for (status, soft, hard) in [
+            (CryptoRevocationStatus::Good, true, true),
+            (CryptoRevocationStatus::Revoked, false, false),
+            (CryptoRevocationStatus::NetworkError, true, false),
+            (CryptoRevocationStatus::Unknown, true, false),
+            (CryptoRevocationStatus::Unsupported, true, false),
+            (CryptoRevocationStatus::NotChecked, true, false),
+        ] {
+            for (mode, accepted) in [
+                (CryptoRevocationMode::SoftFail, soft),
+                (CryptoRevocationMode::HardFail, hard),
+            ] {
+                let cached = record(status, Some(NOW + 1));
+                assert_eq!(
+                    policy_status_after_refresh(mode, cached).await
+                        == CryptoPolicyStatus::Satisfied,
+                    accepted,
+                    "cached {status:?} under {mode:?}"
+                );
+            }
+        }
+        // A refreshed record without a source URI is Unsupported.
+        let refreshed = record(CryptoRevocationStatus::NotChecked, None);
+        assert_eq!(
+            policy_status_after_refresh(CryptoRevocationMode::HardFail, refreshed).await,
+            CryptoPolicyStatus::Failed
+        );
+    }
+
+    #[test]
+    fn only_plain_status_text_is_classified() {
+        for body in [
+            &b"invalid request"[..],
+            b"not valid",
+            b"<html><body>good morning</body></html>",
+            b"-----BEGIN X509 CRL-----",
+            // DER naming an issuer whose name contains a status word.
+            b"\x30\x0a\x0c\x08 good CA",
+        ] {
+            assert_eq!(
+                parse_revocation_response(body),
+                CryptoRevocationStatus::Unsupported,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert_eq!(
+            parse_revocation_response(b"valid\n"),
+            CryptoRevocationStatus::Good
+        );
     }
 }

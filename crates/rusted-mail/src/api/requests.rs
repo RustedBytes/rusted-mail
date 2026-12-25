@@ -1,6 +1,7 @@
 //! Typed IMAP fetch, search, message-set, and JMAP query options.
 
 use super::Serialize;
+pub use crate::models::JmapEmailSort;
 
 /// Options for fetching IMAP message summaries.
 #[derive(Debug, Clone, Serialize)]
@@ -213,6 +214,14 @@ pub struct JmapEmailQuery {
     subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     has_attachment: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sort: Vec<JmapEmailSort>,
+    descending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    calculate_total: bool,
 }
 
 impl JmapEmailQuery {
@@ -254,6 +263,36 @@ impl JmapEmailQuery {
     /// Filters by attachment presence.
     pub fn has_attachment(mut self, value: bool) -> Self {
         self.has_attachment = Some(value);
+        self
+    }
+
+    /// Orders results by the given properties, most significant first.
+    pub fn sort(mut self, sort: impl IntoIterator<Item = JmapEmailSort>) -> Self {
+        self.sort = sort.into_iter().collect();
+        self
+    }
+
+    /// Reverses the requested sort order, for example to list newest mail first.
+    pub fn descending(mut self, value: bool) -> Self {
+        self.descending = value;
+        self
+    }
+
+    /// Skips results before this zero-based index; negative values count from the end.
+    pub fn position(mut self, value: i32) -> Self {
+        self.position = Some(value);
+        self
+    }
+
+    /// Limits the number of returned identifiers. Servers may apply a lower limit.
+    pub fn limit(mut self, value: usize) -> Self {
+        self.limit = Some(value);
+        self
+    }
+
+    /// Asks the server to report the total number of matches.
+    pub fn calculate_total(mut self, value: bool) -> Self {
+        self.calculate_total = value;
         self
     }
 }

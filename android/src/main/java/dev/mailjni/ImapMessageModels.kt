@@ -298,7 +298,8 @@ data class AttachmentChunkRequest(
     val mailbox: String = "INBOX",
     val markSeen: Boolean = false,
     val offset: Int = 0,
-    val length: Int = 256 * 1024
+    val length: Int = 256 * 1024,
+    val cryptoDecryption: CryptoDecryptionOptions? = null
 )
 
 data class IdleRequest(

@@ -151,6 +151,19 @@ class ModelTests(unittest.TestCase):
             _request_json(JmapEmailQuery(sort=(JmapEmailSort.RECEIVED_AT,)))
         )
         self.assertEqual(query["sort"], ["RECEIVED_AT"])
+        self.assertFalse(query["descending"])
+
+        page = json.loads(
+            _request_json(
+                JmapEmailQuery(
+                    descending=True, position=50, limit=25, calculate_total=True
+                )
+            )
+        )
+        self.assertTrue(page["descending"])
+        self.assertEqual(page["position"], 50)
+        self.assertEqual(page["limit"], 25)
+        self.assertTrue(page["calculateTotal"])
 
 
 class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):

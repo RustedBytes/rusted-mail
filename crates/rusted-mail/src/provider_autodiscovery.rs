@@ -55,14 +55,16 @@ pub async fn autodiscover_provider(
         return Ok(discovery);
     }
 
-    if discovery_config.dns_srv
-        && let Some(discovery) = dns_srv_discovery(&input).await
-    {
-        return Ok(discovery);
+    let mut declined = DeclinedServices::default();
+    if discovery_config.dns_srv {
+        match dns_srv_discovery(&input).await {
+            Ok(discovery) => return Ok(discovery),
+            Err(services) => declined = services,
+        }
     }
 
     if discovery_config.host_probe
-        && let Some(discovery) = host_probe_discovery(&input, &discovery_config).await
+        && let Some(discovery) = host_probe_discovery(&input, &discovery_config, declined).await
     {
         return Ok(discovery);
     }
@@ -409,6 +411,10 @@ fn tls_from_socket_type(value: &str) -> Option<TlsMode> {
 fn first_secure_server(servers: Vec<XmlServer>) -> Option<ServerConfig> {
     servers.into_iter().find_map(|server| {
         let host = server.hostname?;
+        // Unsubstituted placeholders such as %EMAILDOMAIN% are not hostnames.
+        if host.contains('%') {
+            return None;
+        }
         validate_public_hostname(&host, "mail server hostname").ok()?;
         Some(ServerConfig {
             host,
@@ -419,7 +425,36 @@ fn first_secure_server(servers: Vec<XmlServer>) -> Option<ServerConfig> {
     })
 }
 
-async fn dns_srv_discovery(input: &DiscoveryInput) -> Option<ProviderDiscovery> {
+/// Transport modes a domain explicitly declined through an SRV target of ".".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DeclinedModes {
+    tls: bool,
+    start_tls: bool,
+}
+
+impl DeclinedModes {
+    fn mark(&mut self, tls: TlsMode) {
+        match tls {
+            TlsMode::Tls => self.tls = true,
+            TlsMode::StartTls => self.start_tls = true,
+        }
+    }
+
+    fn allows(self, tls: TlsMode) -> bool {
+        match tls {
+            TlsMode::Tls => !self.tls,
+            TlsMode::StartTls => !self.start_tls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DeclinedServices {
+    imap: DeclinedModes,
+    smtp: DeclinedModes,
+}
+
+async fn dns_srv_discovery(input: &DiscoveryInput) -> Result<ProviderDiscovery, DeclinedServices> {
     let imap = srv_server(
         &input.domain,
         &[
@@ -427,7 +462,7 @@ async fn dns_srv_discovery(input: &DiscoveryInput) -> Option<ProviderDiscovery> 
             ("_imap._tcp", TlsMode::StartTls),
         ],
     )
-    .await?;
+    .await;
     let smtp = srv_server(
         &input.domain,
         &[
@@ -436,24 +471,58 @@ async fn dns_srv_discovery(input: &DiscoveryInput) -> Option<ProviderDiscovery> 
             ("_smtps._tcp", TlsMode::Tls),
         ],
     )
-    .await?;
+    .await;
+    let (imap, smtp) = match (imap, smtp) {
+        (Ok(imap), Ok(smtp)) => (imap, smtp),
+        (imap, smtp) => {
+            return Err(DeclinedServices {
+                imap: imap.err().unwrap_or_default(),
+                smtp: smtp.err().unwrap_or_default(),
+            });
+        }
+    };
 
-    Some(ProviderDiscovery {
+    Ok(ProviderDiscovery {
         provider: input.domain.clone(),
         domains: vec![input.domain.clone()],
+        auth_notes: srv_auth_notes(&input.domain, [&imap.host, &smtp.host]),
         imap,
         smtp,
-        auth_notes: "Discovered from DNS SRV records.".to_string(),
         source: ProviderDiscoverySource::DnsSrv,
     })
 }
 
-async fn srv_server(domain: &str, services: &[(&str, TlsMode)]) -> Option<ServerConfig> {
+/// RFC 8314 section 5.1: targets outside the queried domain need the user's
+/// confirmation, because an unsigned SRV answer can be forged.
+fn srv_auth_notes(domain: &str, hosts: [&str; 2]) -> String {
+    let mut notes = "Discovered from DNS SRV records.".to_string();
+    let foreign: Vec<_> = hosts
+        .into_iter()
+        .filter(|host| {
+            let host = host.to_ascii_lowercase();
+            host.strip_suffix(domain)
+                .is_none_or(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
+        })
+        .collect();
+    if !foreign.is_empty() {
+        notes.push_str(&format!(
+            " Warning: {} is outside {domain}; confirm it with the user before connecting.",
+            foreign.join(", ")
+        ));
+    }
+    notes
+}
+
+async fn srv_server(
+    domain: &str,
+    services: &[(&str, TlsMode)],
+) -> Result<ServerConfig, DeclinedModes> {
+    let mut declined = DeclinedModes::default();
     let resolver = match configured_resolver().await {
         Ok(resolver) => resolver,
         Err(error) => {
             debug!(error = %error, "failed to initialize DNS resolver");
-            return None;
+            return Err(declined);
         }
     };
 
@@ -466,7 +535,7 @@ async fn srv_server(domain: &str, services: &[(&str, TlsMode)]) -> Option<Server
                 continue;
             }
         };
-        let candidates = lookup
+        let candidates: Vec<_> = lookup
             .answers()
             .iter()
             .filter_map(|record| match &record.data {
@@ -477,13 +546,25 @@ async fn srv_server(domain: &str, services: &[(&str, TlsMode)]) -> Option<Server
                     weight: srv.weight,
                 }),
                 _ => None,
-            });
-        if let Some(server) = select_srv_candidate(candidates, *tls) {
-            return Some(server);
+            })
+            .collect();
+        if srv_service_declined(&candidates) {
+            declined.mark(*tls);
+        } else if let Some(server) = select_srv_candidate(candidates, *tls) {
+            return Ok(server);
         }
     }
 
-    None
+    Err(declined)
+}
+
+/// RFC 6186 section 3.4: a target of "." (empty once the root dot is trimmed)
+/// means the service is not available at the domain.
+fn srv_service_declined(candidates: &[SrvCandidate]) -> bool {
+    !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|candidate| candidate.host.is_empty() || candidate.host == ".")
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +598,7 @@ fn select_srv_candidate(
 async fn host_probe_discovery(
     input: &DiscoveryInput,
     config: &DiscoveryConfig,
+    declined: DeclinedServices,
 ) -> Option<ProviderDiscovery> {
     let timeout_ms = config.timeout_ms.unwrap_or(DISCOVERY_TIMEOUT_MS);
     let imap = first_reachable(
@@ -528,6 +610,7 @@ async fn host_probe_discovery(
             (format!("mail.{}", input.domain), 143, TlsMode::StartTls),
             (input.domain.clone(), 143, TlsMode::StartTls),
         ],
+        declined.imap,
         timeout_ms,
         |host, port| tcp_reachable(host, port, timeout_ms),
     )
@@ -539,6 +622,7 @@ async fn host_probe_discovery(
             (format!("smtp.{}", input.domain), 587, TlsMode::StartTls),
             (format!("mail.{}", input.domain), 587, TlsMode::StartTls),
         ],
+        declined.smtp,
         timeout_ms,
         |host, port| tcp_reachable(host, port, timeout_ms),
     )
@@ -556,6 +640,7 @@ async fn host_probe_discovery(
 
 async fn first_reachable<F, Fut>(
     candidates: &[(String, u16, TlsMode)],
+    declined: DeclinedModes,
     timeout_ms: u64,
     mut reachable: F,
 ) -> Option<ServerConfig>
@@ -564,7 +649,7 @@ where
     Fut: Future<Output = bool>,
 {
     for (host, port, tls) in candidates {
-        if reachable(host.clone(), *port).await {
+        if declined.allows(*tls) && reachable(host.clone(), *port).await {
             return Some(ServerConfig {
                 host: host.clone(),
                 port: *port,
@@ -728,15 +813,79 @@ mod tests {
             ("mail.example.com".to_string(), 143, TlsMode::StartTls),
         ];
 
-        let server = first_reachable(&candidates, DISCOVERY_TIMEOUT_MS, |host, port| async move {
-            host == "mail.example.com" && port == 143
-        })
+        let server = first_reachable(
+            &candidates,
+            DeclinedModes::default(),
+            DISCOVERY_TIMEOUT_MS,
+            |host, port| async move { host == "mail.example.com" && port == 143 },
+        )
         .await
         .unwrap();
 
         assert_eq!(server.host, "mail.example.com");
         assert_eq!(server.port, 143);
         assert!(matches!(server.tls, TlsMode::StartTls));
+    }
+
+    #[tokio::test]
+    async fn srv_declined_services_are_not_probed() {
+        let root = SrvCandidate {
+            host: String::new(),
+            port: 0,
+            priority: 0,
+            weight: 0,
+        };
+        let real = SrvCandidate {
+            host: "imap.example.com".to_string(),
+            ..root.clone()
+        };
+        assert!(srv_service_declined(std::slice::from_ref(&root)));
+        assert!(!srv_service_declined(&[root, real]));
+        assert!(!srv_service_declined(&[]));
+
+        let candidates = vec![
+            ("imap.example.com".to_string(), 993, TlsMode::Tls),
+            ("imap.example.com".to_string(), 143, TlsMode::StartTls),
+        ];
+        let mut declined = DeclinedModes::default();
+        declined.mark(TlsMode::Tls);
+        let server = first_reachable(&candidates, declined, 1, |_, _| async { true })
+            .await
+            .unwrap();
+        assert_eq!(server.port, 143);
+        declined.mark(TlsMode::StartTls);
+        assert!(
+            first_reachable(&candidates, declined, 1, |_, _| async { true })
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn srv_notes_warn_about_targets_outside_the_domain() {
+        let warns = |host| srv_auth_notes("example.com", [host, "smtp.example.com"]).contains(host);
+        assert!(!warns("imap.example.com"));
+        assert!(!warns("IMAP.Example.com"));
+        assert!(!warns("example.com"));
+        assert!(warns("imap.attacker.net"));
+        assert!(warns("notexample.com"));
+    }
+
+    #[test]
+    fn thunderbird_parser_skips_hostnames_with_placeholders() {
+        let server = |host: &str| XmlServer {
+            kind: ServerKind::Imap,
+            hostname: Some(host.to_string()),
+            port: Some(993),
+            tls: Some(TlsMode::Tls),
+        };
+        let selected = first_secure_server(vec![
+            server("imap.%EMAILDOMAIN%"),
+            server("imap.example.com"),
+        ])
+        .unwrap();
+        assert_eq!(selected.host, "imap.example.com");
+        assert!(first_secure_server(vec![server("%EMAILDOMAIN%")]).is_none());
     }
 
     #[test]

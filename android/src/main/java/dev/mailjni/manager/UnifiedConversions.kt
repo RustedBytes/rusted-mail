@@ -140,7 +140,7 @@ fun JmapEmail.toUnifiedMessageSummary(
         to = to.map { it.toUnifiedEmailAddress() },
         cc = cc.map { it.toUnifiedEmailAddress() },
         replyTo = replyTo.map { it.toUnifiedEmailAddress() },
-        timestampMs = receivedAt ?: sentAt,
+        timestampMs = (receivedAt ?: sentAt)?.let { it * 1000L },
         preview = preview,
         flags = keywords,
         read = keywords.contains(UnifiedFlag.SEEN.jmapKeyword),
@@ -170,7 +170,7 @@ fun JmapEmail.toUnifiedMessageBody(
         cc = cc.map { it.toUnifiedEmailAddress() },
         bcc = bcc.map { it.toUnifiedEmailAddress() },
         replyTo = replyTo.map { it.toUnifiedEmailAddress() },
-        timestampMs = receivedAt ?: sentAt,
+        timestampMs = (receivedAt ?: sentAt)?.let { it * 1000L },
         preview = preview,
         attachments = attachments.map {
             UnifiedAttachment(

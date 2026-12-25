@@ -1,4 +1,6 @@
-// S/MIME: openssl.\n\n#[test]
+// S/MIME: openssl.
+
+#[test]
 fn decrypts_openssl_smime_enveloped_data_fixture_when_available() {
     if !openssl_available() {
         eprintln!("skipping OpenSSL S/MIME fixture test: openssl executable not found");
@@ -38,6 +40,16 @@ fn decrypts_openssl_smime_enveloped_data_fixture_when_available() {
         },
     )
     .expect("decrypt OpenSSL S/MIME enveloped-data");
+
+    assert!(
+        decrypted
+            .status
+            .errors
+            .iter()
+            .any(|error| error.contains("no integrity protection")),
+        "{:?}",
+        decrypted.status
+    );
 
     assert!(
         String::from_utf8(decrypted.raw)
@@ -135,7 +147,7 @@ fn verifies_openssl_signed_smime_when_available() {
     assert_openssl_success(output, "openssl smime -sign");
 
     let signed = fs::read(&signed_path).expect("read OpenSSL signed output");
-    let status = verify_raw(
+    let status = verify_status(
         &signed,
         &CryptoVerificationOptions {
             materials: vec![cert],

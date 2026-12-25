@@ -29,9 +29,8 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::internal_imap::client::{
-    Capabilities, ClientError, RawClient, Session, Tls, Unauthenticated,
+    Capabilities, ClientError, RawClient, Session, Tls, Unauthenticated, client::next_frame_len,
 };
-use imap_core::error::ParseError;
 use imap_core::parser::parse_response;
 
 /// Default deadline for the TCP connect step.
@@ -308,7 +307,10 @@ async fn write_all_with_timeout<S: AsyncWrite + Unpin>(
         .map_err(ClientError::Io)
 }
 
-/// Read enough bytes from `stream` (re-using `buf`) to parse one complete
+/// Ceiling for a single response received before TLS is active.
+const MAX_PRE_TLS_FRAME_SIZE: usize = 64 * 1024;
+
+/// Read enough bytes from `stream` (re-using `buf`) to hold one complete
 /// IMAP frame, then return that frame's bytes (split out of `buf`).
 async fn read_one_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
@@ -317,20 +319,13 @@ async fn read_one_frame<S: AsyncRead + Unpin>(
 ) -> Result<Vec<u8>, ClientError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        // Try to parse any frame already buffered.
-        if !buf.is_empty() {
-            match parse_response(buf) {
-                Ok((remaining, _)) => {
-                    let consumed = buf.len() - remaining.len();
-                    return Ok(buf.split_to(consumed).to_vec());
-                }
-                Err(ParseError::Incomplete) => {}
-                Err(_) => {
-                    return Err(ClientError::CommandFailed(
-                        "malformed pre-TLS response".into(),
-                    ));
-                }
-            }
+        if let Some(consumed) = next_frame_len(buf)? {
+            return Ok(buf.split_to(consumed).to_vec());
+        }
+        if buf.len() > MAX_PRE_TLS_FRAME_SIZE {
+            return Err(ClientError::FrameTooLarge {
+                max: MAX_PRE_TLS_FRAME_SIZE,
+            });
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {

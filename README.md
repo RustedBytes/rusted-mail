@@ -1,7 +1,7 @@
 # Rusted Mail
 
 [![CI](https://github.com/RustedBytes/rusted-mail/actions/workflows/ci.yml/badge.svg)](https://github.com/RustedBytes/rusted-mail/actions/workflows/ci.yml)
-[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-93450a.svg?logo=rust)](https://www.rust-lang.org)
+[![Rust 1.101+](https://img.shields.io/badge/rust-1.101%2B-93450a.svg?logo=rust)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A typed, asynchronous mail engine for Rust, Python, and Android. Rusted Mail
@@ -216,7 +216,7 @@ test suites; they are not application features.
 
 ## Build from source
 
-Host development requires Rust 1.95 or newer. Android builds additionally
+Host development requires Rust 1.101 or newer. Android builds additionally
 require Java 21, Android SDK 36, Android NDK 28.2.13676358, and
 [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk).
 

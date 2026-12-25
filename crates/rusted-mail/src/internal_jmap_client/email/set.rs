@@ -22,6 +22,14 @@ use crate::internal_jmap_client::{
 };
 use std::collections::HashMap;
 
+/// Builds a `PatchObject` path, escaping `key` as a JSON Pointer token (RFC 6901).
+///
+/// Set members are removed by patching them to `null`; `false` is not a valid
+/// value for them (RFC 8620 section 5.3, RFC 8621 section 4.1.1).
+fn patch_path(property: &str, key: &str) -> String {
+    format!("{property}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
 impl Email<Set> {
     pub fn mailbox_ids<T, U>(&mut self, mailbox_ids: T) -> &mut Self
     where
@@ -43,7 +51,7 @@ impl Email<Set> {
         self.mailbox_ids = None;
         self.patch
             .get_or_insert_with(HashMap::new)
-            .insert(format!("mailboxIds/{mailbox_id}"), set);
+            .insert(patch_path("mailboxIds", mailbox_id), set.then_some(true));
         self
     }
 
@@ -60,7 +68,7 @@ impl Email<Set> {
         self.keywords = None;
         self.patch
             .get_or_insert_with(HashMap::new)
-            .insert(format!("keywords/{keyword}"), set);
+            .insert(patch_path("keywords", keyword), set.then_some(true));
         self
     }
 

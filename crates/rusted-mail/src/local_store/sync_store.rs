@@ -1,7 +1,7 @@
 //! Turso store synchronization entrypoints.
 
 #[cfg(feature = "turso-native-sync")]
-use super::map_turso_error;
+use super::{LOCAL_STORE_IO, map_turso_error};
 use super::{MailJniError, StoreSyncStats, active_turso_store};
 
 pub(crate) async fn store_sync_push() -> Result<StoreSyncStats, MailJniError> {
@@ -17,6 +17,7 @@ pub(crate) async fn store_sync_push() -> Result<StoreSyncStats, MailJniError> {
         let Some(sync) = &store.sync else {
             return Ok(sync_unavailable_stats());
         };
+        let _store_guard = LOCAL_STORE_IO.lock().await;
         sync.push().await.map_err(map_turso_error)?;
         Ok(StoreSyncStats {
             available: true,
@@ -41,6 +42,7 @@ pub(crate) async fn store_sync_pull() -> Result<StoreSyncStats, MailJniError> {
         let Some(sync) = &store.sync else {
             return Ok(sync_unavailable_stats());
         };
+        let _store_guard = LOCAL_STORE_IO.lock().await;
         let pulled = sync.pull().await.map_err(map_turso_error)?;
         Ok(StoreSyncStats {
             available: true,
@@ -65,6 +67,7 @@ pub(crate) async fn store_sync_checkpoint() -> Result<StoreSyncStats, MailJniErr
         let Some(sync) = &store.sync else {
             return Ok(sync_unavailable_stats());
         };
+        let _store_guard = LOCAL_STORE_IO.lock().await;
         sync.checkpoint().await.map_err(map_turso_error)?;
         Ok(StoreSyncStats {
             available: true,

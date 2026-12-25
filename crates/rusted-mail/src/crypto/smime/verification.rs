@@ -1,13 +1,17 @@
 //! CMS signature parsing, certificate matching, and signature verification.
 
+use x509_cert::ext::pkix::{
+    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName, name::GeneralName,
+};
+
 use super::{
     Certificate, CertificateChoices, ContentInfo, CryptoPolicyStatus, CryptoProtocol,
-    CryptoSignatureStatus, CryptoTrustStatus, Decode, DecodePublicKey, Digest, ECDSA_WITH_SHA_256,
-    ECDSA_WITH_SHA_384, Encode, ID_CONTENT_TYPE, ID_DATA, ID_MESSAGE_DIGEST, ID_SHA_256,
-    ID_SHA_384, ID_SHA_512, ID_SIGNED_DATA, MessageCryptoStatus, ObjectIdentifier, OctetString,
-    RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
-    SHA_512_WITH_RSA_ENCRYPTION, Sha256, Sha384, Sha512, SignedData, SignerIdentifier, SystemTime,
-    Verifier,
+    CryptoSignatureStatus, CryptoTrustStatus, CryptoVerificationOptions, Decode, DecodePublicKey,
+    Digest, ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, Encode, ID_CONTENT_TYPE, ID_DATA,
+    ID_MESSAGE_DIGEST, ID_SHA_256, ID_SHA_384, ID_SHA_512, ID_SIGNED_DATA, MessageCryptoStatus,
+    ObjectIdentifier, OctetString, RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION,
+    SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION, Sha256, Sha384, Sha512, SignedData,
+    SignerIdentifier, SystemTime, Verifier, parse_certificate,
 };
 
 pub(super) fn verify_with_supplied_signer_certificate(
@@ -122,24 +126,156 @@ pub(super) fn smime_signer_ids(signature_der: &[u8], fallback: Vec<String>) -> V
 }
 
 pub(super) fn cms_signer_certificate_ids(signature_der: &[u8]) -> Vec<String> {
-    let Some(signed_data) = signed_data_from_content_info(signature_der).ok() else {
-        return Vec::new();
-    };
-    let Some(certificates) = signed_data.certificates.as_ref() else {
-        return Vec::new();
-    };
     let mut ids = Vec::new();
-    for signer_info in signed_data.signer_infos.0.iter() {
-        for choice in certificates.0.iter() {
-            let CertificateChoices::Certificate(cert) = choice else {
-                continue;
-            };
-            if signer_identifier_matches_certificate(&signer_info.sid, cert).unwrap_or(false) {
-                push_unique_all(&mut ids, certificate_identity_ids(cert));
-            }
-        }
+    for cert in signer_certificates(signature_der, &[]) {
+        push_unique_all(&mut ids, certificate_identity_ids(&cert));
     }
     ids
+}
+
+/// Resolves each signer to one certificate, preferring those embedded in the
+/// message. This is the order used for verification, so a second embedded
+/// certificate that merely shares the identifier is never reported.
+fn signer_certificates(signature_der: &[u8], supplied: &[Certificate]) -> Vec<Certificate> {
+    let Ok(signed_data) = signed_data_from_content_info(signature_der) else {
+        return Vec::new();
+    };
+    let embedded = signed_data
+        .certificates
+        .iter()
+        .flat_map(|certificates| certificates.0.iter())
+        .filter_map(|choice| match choice {
+            CertificateChoices::Certificate(cert) => Some(cert),
+            CertificateChoices::Other(_) => None,
+        });
+    signed_data
+        .signer_infos
+        .0
+        .iter()
+        .filter_map(|signer_info| {
+            embedded.clone().chain(supplied).find(|cert| {
+                signer_identifier_matches_certificate(&signer_info.sid, cert).unwrap_or(false)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a supplied certificate may issue other certificates.
+pub(super) fn is_trust_anchor(cert: &Certificate) -> bool {
+    let tbs = cert.tbs_certificate();
+    if tbs.version() == x509_cert::Version::V1 {
+        // Version 1 roots predate basicConstraints.
+        return tbs.subject() == tbs.issuer();
+    }
+    let is_ca = matches!(
+        tbs.get_extension::<BasicConstraints>(),
+        Ok(Some((_, constraints))) if constraints.ca
+    );
+    let may_sign_certificates = match tbs.get_extension::<KeyUsage>() {
+        Ok(usage) => usage.is_none_or(|(_, usage)| usage.key_cert_sign()),
+        Err(_) => false,
+    };
+    is_ca && may_sign_certificates
+}
+
+pub(super) fn check_signer_certificate_usage(
+    signature_der: &[u8],
+    supplied: &[Certificate],
+) -> Result<(), String> {
+    signer_certificates(signature_der, supplied)
+        .iter()
+        .try_for_each(validate_certificate_usage)
+}
+
+/// Enforces RFC 8550 sections 4.4.2 and 4.4.4 on a signer certificate.
+fn validate_certificate_usage(cert: &Certificate) -> Result<(), String> {
+    const EMAIL_PROTECTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
+    const ANY_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
+
+    let tbs = cert.tbs_certificate();
+    let key_usage = tbs
+        .get_extension::<KeyUsage>()
+        .map_err(|error| format!("S/MIME signer certificate key usage is malformed: {error}"))?;
+    if key_usage.is_some_and(|(_, usage)| !usage.digital_signature() && !usage.non_repudiation()) {
+        return Err("S/MIME signer certificate key usage does not permit signatures".to_string());
+    }
+    let extended_key_usage = tbs.get_extension::<ExtendedKeyUsage>().map_err(|error| {
+        format!("S/MIME signer certificate extended key usage is malformed: {error}")
+    })?;
+    if extended_key_usage.is_some_and(|(_, usage)| {
+        !usage.0.contains(&EMAIL_PROTECTION) && !usage.0.contains(&ANY_EXTENDED_KEY_USAGE)
+    }) {
+        return Err(
+            "S/MIME signer certificate extended key usage does not permit email protection"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Checks the sender against the signer certificates (RFC 8550 section 3).
+///
+/// Certificates without email addresses carry no claim to compare. A match on
+/// `Sender` alone is accepted as delegated sending, but noted in `errors`
+/// because readers usually see only `From`.
+pub(super) fn check_certificate_sender(
+    signature_der: &[u8],
+    verification: &CryptoVerificationOptions,
+    message: &mail_parser::Message<'_>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let supplied: Vec<Certificate> = verification
+        .materials
+        .iter()
+        .filter_map(|material| parse_certificate(material).ok())
+        .collect();
+    let emails: Vec<String> = signer_certificates(signature_der, &supplied)
+        .iter()
+        .flat_map(certificate_emails)
+        .collect();
+    // `body.from` shows the first address, so that is the one to compare.
+    let from = first_address(message.from());
+    let sender = first_address(message.sender());
+    if emails.is_empty() || (from.is_none() && sender.is_none()) {
+        return true;
+    }
+    let is_certified = |address: Option<&str>| {
+        address.is_some_and(|address| {
+            emails
+                .iter()
+                .any(|email| email.trim().eq_ignore_ascii_case(address.trim()))
+        })
+    };
+    if is_certified(from) {
+        return true;
+    }
+    if is_certified(sender) {
+        errors.push(
+            "signer certificate matches the Sender address, not the From address".to_string(),
+        );
+        return true;
+    }
+    false
+}
+
+fn first_address<'m>(addresses: Option<&'m mail_parser::Address<'_>>) -> Option<&'m str> {
+    addresses?.first()?.address.as_deref()
+}
+
+fn certificate_emails(cert: &Certificate) -> Vec<String> {
+    let tbs = cert.tbs_certificate();
+    let mut emails = Vec::new();
+    if let Ok(Some((_, names))) = tbs.get_extension::<SubjectAltName>() {
+        emails.extend(names.0.iter().filter_map(|name| match name {
+            GeneralName::Rfc822Name(email) => Some(email.to_string()),
+            _ => None,
+        }));
+    }
+    if let Ok(Some(email)) = tbs.subject().email_address() {
+        emails.push(email.to_string());
+    }
+    emails
 }
 
 pub(super) fn signed_data_from_content_info(signature_der: &[u8]) -> Result<SignedData, String> {
@@ -202,6 +338,7 @@ pub(super) fn verify_signer_with_supplied_certificate(
     signer_cert: &Certificate,
 ) -> Result<(), String> {
     validate_certificate_validity(signer_cert, SystemTime::now())?;
+    validate_certificate_usage(signer_cert)?;
     let content_digest = verify_digest_content(signed_content, &signer_info.digest_alg.oid)?;
     let signed_attrs = signer_info
         .signed_attrs

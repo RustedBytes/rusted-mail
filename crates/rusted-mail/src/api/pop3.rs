@@ -264,6 +264,10 @@ pub struct Pop3Message {
 }
 
 /// Owned authenticated POP3 session.
+///
+/// A timeout, cancelled call, oversized reply, or connection error leaves the
+/// session unusable: later calls fail with [`Error::Network`] and pending
+/// deletions are not committed. Connect again to continue.
 pub struct Pop3Session {
     connection: Mutex<Option<crate::pop3::Pop3Connection>>,
 }

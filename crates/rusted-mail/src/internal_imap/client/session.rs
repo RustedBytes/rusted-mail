@@ -18,14 +18,13 @@
 //! explicit `CAPABILITY` round-trip.
 
 use std::marker::PhantomData;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use tokio::sync::broadcast;
 
 use crate::internal_imap::client::capabilities::Capabilities;
-use crate::internal_imap::client::client::RawClient;
+use crate::internal_imap::client::client::{CONTINUATION_TIMEOUT, Progress, RawClient};
 use crate::internal_imap::client::credentials::{OAuthToken, Password, imap_quoted};
 use crate::internal_imap::client::error::ClientError;
 use crate::internal_imap::client::flags::{Flag, StoreAction};
@@ -86,7 +85,8 @@ pub struct FetchResult {
 // --- State-agnostic helpers --------------------------------------------
 
 impl<S, T> Session<S, T> {
-    fn transition_state<NewState>(self) -> Session<NewState, T> {
+    /// Re-tag the session's state. Performs no I/O.
+    pub(crate) fn transition_state<NewState>(self) -> Session<NewState, T> {
         Session {
             raw: self.raw,
             capabilities: self.capabilities,
@@ -112,14 +112,30 @@ impl<S, T> Session<S, T> {
         self.raw.events()
     }
 
+    /// True once the connection can no longer be used and must be replaced.
+    pub fn is_broken(&self) -> bool {
+        self.raw.is_broken()
+    }
+
+    /// `SELECT` or `EXAMINE` a mailbox. Valid with a mailbox already selected,
+    /// which the server then deselects (RFC 3501 §6.3.1). The caller is
+    /// responsible for tracking the resulting state.
+    pub(crate) async fn open_mailbox(
+        &mut self,
+        mailbox: &str,
+        read_only: bool,
+    ) -> Result<(), ClientError> {
+        let command = if read_only { "EXAMINE" } else { "SELECT" };
+        let cmd = format!("{command} {}", imap_quoted(mailbox)?);
+        self.raw.execute_command(&cmd).await.map(|_| ())
+    }
+
     /// Issue an explicit `CAPABILITY` command and update the cached set.
     /// Used after STARTTLS and after authentication when the OK response
     /// did not carry a `[CAPABILITY …]` response code.
     pub async fn refresh_capabilities(&mut self) -> Result<(), ClientError> {
-        let mut events = self.raw.events();
-        let _resp = self.raw.execute_command("CAPABILITY").await?;
-        // The CAPABILITY response is broadcast as an untagged data frame.
-        while let Ok(event) = events.try_recv() {
+        let (_tagged, frames) = self.raw.execute_collecting("CAPABILITY").await?;
+        for event in frames {
             if let Ok((_, response)) = parse_response(&event)
                 && self.capabilities.try_update_from(&response)
             {
@@ -182,7 +198,8 @@ impl Session<Unauthenticated, Tls> {
     /// `LOGIN` over TLS. The username and password are sent as IMAP
     /// quoted strings with proper escaping (`"`, `\`).
     ///
-    /// Returns [`ClientError::CommandFailed`] if the credentials cannot be
+    /// Returns [`ClientError::UnsupportedCapability`] if the server advertises
+    /// `LOGINDISABLED`, and [`ClientError::CommandFailed`] if the credentials cannot be
     /// represented as quoted strings (8-bit, control bytes, CR, LF). Use
     /// [`Self::authenticate_plain`] in that case.
     pub async fn login(
@@ -190,6 +207,10 @@ impl Session<Unauthenticated, Tls> {
         user: &str,
         pass: Password,
     ) -> Result<Session<Authenticated, Tls>, ClientError> {
+        // RFC 3501 §6.2.3: a client MUST NOT send LOGIN in this case.
+        if self.capabilities.login_disabled {
+            return Err(ClientError::UnsupportedCapability("LOGIN"));
+        }
         let user_q = imap_quoted(user)?;
         let pass_q = pass.as_imap_quoted()?;
         let cmd = format!("LOGIN {user_q} {pass_q}");
@@ -218,10 +239,12 @@ impl Session<Unauthenticated, Tls> {
         }
 
         let mut events = self.raw.events();
-        let (_tag, reply_rx) = self.raw.send_command_async("AUTHENTICATE PLAIN").await?;
+        let (_tag, mut reply) = self.raw.send_command_async("AUTHENTICATE PLAIN").await?;
 
         // Wait for `+ ...` continuation request.
-        wait_for_continuation(&mut events, Duration::from_secs(30)).await?;
+        reply
+            .wait_for_continuation(&mut events, CONTINUATION_TIMEOUT)
+            .await?;
 
         // SASL PLAIN: \0<authzid>\0<authcid>\0<password>; we use empty authzid.
         let mut sasl = Vec::with_capacity(2 + user.len() + pass.as_str().len());
@@ -233,10 +256,7 @@ impl Session<Unauthenticated, Tls> {
         payload.extend_from_slice(b"\r\n");
         self.raw.send_raw(payload).await?;
 
-        let frame = match reply_rx.await {
-            Ok(r) => r?,
-            Err(_) => return Err(ClientError::ConnectionClosed),
-        };
+        let frame = reply.wait(self.raw.default_timeout).await?;
         self.refresh_capabilities_from_frame(&frame).await?;
         Ok(self.transition_state())
     }
@@ -258,17 +278,25 @@ impl Session<Unauthenticated, Tls> {
         }
 
         let mut events = self.raw.events();
-        let (_tag, reply_rx) = self.raw.send_command_async("AUTHENTICATE XOAUTH2").await?;
-        wait_for_continuation(&mut events, Duration::from_secs(30)).await?;
+        let (_tag, mut reply) = self.raw.send_command_async("AUTHENTICATE XOAUTH2").await?;
+        reply
+            .wait_for_continuation(&mut events, CONTINUATION_TIMEOUT)
+            .await?;
 
         let sasl = format!("user={user}\x01auth=Bearer {}\x01\x01", token.as_str());
         let mut payload = BASE64_STANDARD.encode(sasl.as_bytes()).into_bytes();
         payload.extend_from_slice(b"\r\n");
         self.raw.send_raw(payload).await?;
 
-        let frame = match reply_rx.await {
-            Ok(r) => r?,
-            Err(_) => return Err(ClientError::ConnectionClosed),
+        let frame = match reply.progress(&mut events, CONTINUATION_TIMEOUT).await? {
+            Progress::Completed(result) => result?,
+            Progress::Continuation => {
+                // The token was rejected and the server sent the details as a
+                // challenge. It only completes the command after a dummy
+                // response (RFC 7628 §3.2.3; empty for XOAUTH2).
+                self.raw.send_raw(b"\r\n".to_vec()).await?;
+                reply.wait(self.raw.default_timeout).await?
+            }
         };
         self.refresh_capabilities_from_frame(&frame).await?;
         Ok(self.transition_state())
@@ -301,17 +329,13 @@ impl<T> Session<Authenticated, T> {
 
     /// `SELECT` — open a mailbox read-write and transition to `Selected`.
     pub async fn select(mut self, mailbox: &str) -> Result<Session<Selected, T>, ClientError> {
-        let mb = imap_quoted(mailbox)?;
-        let cmd = format!("SELECT {mb}");
-        self.raw.execute_command(&cmd).await?;
+        self.open_mailbox(mailbox, false).await?;
         Ok(self.transition_state())
     }
 
     /// `EXAMINE` — open a mailbox read-only and transition to `Selected`.
     pub async fn examine(mut self, mailbox: &str) -> Result<Session<Selected, T>, ClientError> {
-        let mb = imap_quoted(mailbox)?;
-        let cmd = format!("EXAMINE {mb}");
-        self.raw.execute_command(&cmd).await?;
+        self.open_mailbox(mailbox, true).await?;
         Ok(self.transition_state())
     }
 
@@ -336,13 +360,7 @@ impl<T> Session<Authenticated, T> {
             format!("QRESYNC ({uid_validity} {last_mod_seq} {known_set})")
         };
         let cmd = format!("EXAMINE {mb} ({qresync})");
-        let mut events = self.raw.events();
-        while events.try_recv().is_ok() {}
-        let tagged = self.raw.execute_command(&cmd).await?;
-        let mut frames = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            frames.push(event);
-        }
+        let (tagged, mut frames) = self.raw.execute_collecting(&cmd).await?;
         frames.push(tagged);
         Ok((self.transition_state(), frames))
     }
@@ -380,14 +398,10 @@ impl<T> Session<Authenticated, T> {
         cmd: &str,
         response_prefix: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
-        let mut events = self.raw.events();
-        let tagged = self.raw.execute_command(cmd).await?;
+        let (tagged, frames) = self.raw.execute_collecting(cmd).await?;
         let mut collected = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if event
-                .get(..response_prefix.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(response_prefix))
-            {
+        for event in frames {
+            if strip_prefix_ci(&event, response_prefix).is_some() {
                 collected.extend_from_slice(&event);
             }
         }
@@ -405,15 +419,13 @@ impl<T> Session<Authenticated, T> {
         } else {
             items.join(" ")
         };
-        let mut events = self.raw.events();
         let cmd = format!("STATUS {} ({})", imap_quoted(mailbox)?, item_list);
-        let tagged = self.raw.execute_command(&cmd).await?;
-        while let Ok(event) = events.try_recv() {
-            if let Ok((_, Response::Data(DataResponse::Status { .. }))) = parse_response(&event) {
-                return Ok(event);
-            }
-        }
-        Ok(tagged)
+        let (tagged, frames) = self.raw.execute_collecting(&cmd).await?;
+        // Matched by name only: the parser rejects 63-bit HIGHESTMODSEQ values.
+        Ok(frames
+            .into_iter()
+            .find(|frame| strip_prefix_ci(frame, b"* STATUS ").is_some())
+            .unwrap_or(tagged))
     }
 
     /// `GETQUOTAROOT` — return raw quota-root/quota frames for a mailbox.
@@ -435,10 +447,9 @@ impl<T> Session<Authenticated, T> {
     }
 
     async fn run_quota_command(&mut self, cmd: &str) -> Result<Vec<u8>, ClientError> {
-        let mut events = self.raw.events();
-        let tagged = self.raw.execute_command(cmd).await?;
+        let (tagged, frames) = self.raw.execute_collecting(cmd).await?;
         let mut collected = Vec::new();
-        while let Ok(event) = events.try_recv() {
+        for event in frames {
             let upper = String::from_utf8_lossy(&event).to_ascii_uppercase();
             if upper.starts_with("* QUOTA ") || upper.starts_with("* QUOTAROOT ") {
                 collected.extend_from_slice(&event);
@@ -456,9 +467,8 @@ impl<T> Session<Authenticated, T> {
         if !self.capabilities.namespace {
             return Err(ClientError::UnsupportedCapability("NAMESPACE"));
         }
-        let mut events = self.raw.events();
-        let tagged = self.raw.execute_command("NAMESPACE").await?;
-        while let Ok(event) = events.try_recv() {
+        let (tagged, frames) = self.raw.execute_collecting("NAMESPACE").await?;
+        for event in frames {
             if String::from_utf8_lossy(&event)
                 .to_ascii_uppercase()
                 .starts_with("* NAMESPACE ")
@@ -483,17 +493,15 @@ impl<T> Session<Authenticated, T> {
     ) -> Result<Vec<u8>, ClientError> {
         let cmd = format!("APPEND {} {{{}}}", imap_quoted(mailbox)?, message.len());
         let mut events = self.raw.events();
-        let (_tag, tagged) = self.raw.send_command_async(&cmd).await?;
-        wait_for_continuation(&mut events, self.raw.default_timeout).await?;
+        let (_tag, mut reply) = self.raw.send_command_async(&cmd).await?;
+        reply
+            .wait_for_continuation(&mut events, self.raw.default_timeout)
+            .await?;
         let mut payload = Vec::with_capacity(message.len() + 2);
         payload.extend_from_slice(message);
         payload.extend_from_slice(b"\r\n");
         self.raw.send_raw(payload).await?;
-        match tokio::time::timeout(self.raw.default_timeout, tagged).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ClientError::ConnectionClosed),
-            Err(_) => Err(ClientError::Timeout),
-        }
+        reply.wait(self.raw.default_timeout).await
     }
 
     /// `DELETE` — delete a mailbox.
@@ -552,15 +560,19 @@ impl<T> Session<Selected, T> {
         items: &str,
     ) -> Result<Vec<FetchResult>, ClientError> {
         let cmd = format!("UID FETCH {uid_set} {items}");
-        self.run_fetch(&cmd).await
+        let mut results = self.run_fetch(&cmd).await?;
+        // RFC 3501 §6.4.8: responses to UID FETCH always carry the UID, so
+        // anything else is an unsolicited flag update.
+        results.retain(|result| result.uid.is_some());
+        Ok(results)
     }
 
     async fn run_fetch(&mut self, cmd: &str) -> Result<Vec<FetchResult>, ClientError> {
-        let mut events = self.raw.events();
-        let _resp = self.raw.execute_command(cmd).await?;
+        let (_tagged, frames) = self.raw.execute_collecting(cmd).await?;
 
         let mut results = Vec::new();
-        while let Ok(event) = events.try_recv() {
+        for event in frames {
+            let event = without_fetch_modseq(event);
             if let Ok((_, Response::Data(DataResponse::Fetch { seq, attributes }))) =
                 parse_response(&event)
             {
@@ -613,18 +625,17 @@ impl<T> Session<Selected, T> {
 
     /// `SEARCH` — return the message **sequence numbers** matching `query`.
     pub async fn search(&mut self, query: SearchQuery) -> Result<Vec<u32>, ClientError> {
-        self.run_search(&format!("SEARCH {}", query.build())).await
+        self.run_search(&query.into_command("SEARCH")).await
     }
 
     /// `UID SEARCH` — return the message **UIDs** matching `query`.
     pub async fn uid_search(&mut self, query: SearchQuery) -> Result<Vec<u32>, ClientError> {
-        self.run_search(&format!("UID SEARCH {}", query.build()))
-            .await
+        self.run_search(&query.into_command("UID SEARCH")).await
     }
 
     /// `UID SEARCH` with a caller-rendered criterion string.
     pub async fn uid_search_raw(&mut self, criteria: &str) -> Result<Vec<u32>, ClientError> {
-        self.run_search(&format!("UID SEARCH {criteria}")).await
+        self.run_search(&[format!("UID SEARCH {criteria}")]).await
     }
 
     /// `UID SORT` — return sorted message UIDs matching `query`.
@@ -637,12 +648,11 @@ impl<T> Session<Selected, T> {
         if !self.capabilities.sort {
             return Err(ClientError::UnsupportedCapability("SORT"));
         }
-        let cmd = format!("UID SORT ({}) {} {}", sort_criteria, charset, query.build());
-        let mut events = self.raw.events();
-        let _resp = self.raw.execute_command(&cmd).await?;
+        let cmd = query.into_charset_command(&format!("UID SORT ({sort_criteria})"), charset);
+        let (_tagged, frames) = self.raw.execute_segments_collecting(&cmd).await?;
 
         let mut all_ids = Vec::new();
-        while let Ok(event) = events.try_recv() {
+        for event in frames {
             let line = String::from_utf8_lossy(&event);
             let Some(rest) = line.trim().strip_prefix("* SORT ") else {
                 continue;
@@ -665,12 +675,11 @@ impl<T> Session<Selected, T> {
         if !self.capabilities.thread {
             return Err(ClientError::UnsupportedCapability("THREAD"));
         }
-        let cmd = format!("UID THREAD {} {} {}", algorithm, charset, query.build());
-        let mut events = self.raw.events();
-        let _resp = self.raw.execute_command(&cmd).await?;
+        let cmd = query.into_charset_command(&format!("UID THREAD {algorithm}"), charset);
+        let (_tagged, frames) = self.raw.execute_segments_collecting(&cmd).await?;
 
         let mut payloads = Vec::new();
-        while let Ok(event) = events.try_recv() {
+        for event in frames {
             let line = String::from_utf8_lossy(&event);
             let Some(rest) = line.trim().strip_prefix("* THREAD") else {
                 continue;
@@ -683,15 +692,21 @@ impl<T> Session<Selected, T> {
         Ok(payloads.join(" "))
     }
 
-    async fn run_search(&mut self, cmd: &str) -> Result<Vec<u32>, ClientError> {
-        let mut events = self.raw.events();
-        let _resp = self.raw.execute_command(cmd).await?;
+    async fn run_search(&mut self, cmd: &[String]) -> Result<Vec<u32>, ClientError> {
+        let (_tagged, frames) = self.raw.execute_segments_collecting(cmd).await?;
 
         let mut all_ids = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if let Ok((_, Response::Data(DataResponse::Search(ids)))) = parse_response(&event) {
-                all_ids.extend(ids);
-            }
+        for frame in frames {
+            let Some(rest) = strip_prefix_ci(&frame, b"* SEARCH") else {
+                continue;
+            };
+            // A MODSEQ search appends `(MODSEQ n)` (RFC 7162 §3.1.5).
+            let line = String::from_utf8_lossy(rest);
+            let ids = line.split('(').next().unwrap_or_default();
+            all_ids.extend(
+                ids.split_ascii_whitespace()
+                    .filter_map(|value| value.parse::<u32>().ok()),
+            );
         }
         Ok(all_ids)
     }
@@ -767,10 +782,15 @@ impl<T> Session<Selected, T> {
         Ok(self.transition_state())
     }
 
+    /// Whether `UNSELECT` can be used. It is part of IMAP4rev2 (RFC 9051).
+    pub fn supports_unselect(&self) -> bool {
+        self.capabilities.unselect || self.capabilities.imap4rev2
+    }
+
     /// `UNSELECT` (RFC 3691) — like `CLOSE` but without expunging. Errors
     /// if the server has not advertised the `UNSELECT` capability.
     pub async fn unselect(mut self) -> Result<Session<Authenticated, T>, ClientError> {
-        if !self.capabilities.unselect {
+        if !self.supports_unselect() {
             return Err(ClientError::UnsupportedCapability("UNSELECT"));
         }
         self.raw.execute_command("UNSELECT").await?;
@@ -791,9 +811,11 @@ impl<T> Session<Selected, T> {
         }
         let mut events = self.raw.events();
         let writer = self.raw.writer();
-        let (_tag, reply_rx) = self.raw.send_command_async("IDLE").await?;
-        wait_for_continuation(&mut events, Duration::from_secs(30)).await?;
-        Ok(IdleHandle::new(writer, reply_rx))
+        let (_tag, mut reply) = self.raw.send_command_async("IDLE").await?;
+        reply
+            .wait_for_continuation(&mut events, CONTINUATION_TIMEOUT)
+            .await?;
+        Ok(IdleHandle::new(writer, reply))
     }
 
     /// `MOVE` (RFC 6851). Errors if the server has not advertised `MOVE`.
@@ -821,39 +843,53 @@ impl<T> Session<Selected, T> {
 
 // --- Helpers -----------------------------------------------------------
 
-/// Wait for the next `+ ...` continuation request on the broadcast
-/// channel, dropping any other untagged frames in the interim.
-async fn wait_for_continuation(
-    events: &mut broadcast::Receiver<Vec<u8>>,
-    timeout: Duration,
-) -> Result<(), ClientError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(ClientError::Timeout);
+fn strip_prefix_ci<'a>(frame: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (head, rest) = frame.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// Remove the `MODSEQ (n)` item from a `FETCH` response. CONDSTORE servers
+/// add it unasked (RFC 7162 §3.1), but the parser does not know it.
+fn without_fetch_modseq(mut frame: Vec<u8>) -> Vec<u8> {
+    const ITEM: &[u8] = b"MODSEQ (";
+    let mut pos = 0;
+    let mut in_quote = false;
+    while let Some(&byte) = frame.get(pos) {
+        match byte {
+            b'\\' if in_quote => pos += 1,
+            b'"' => in_quote = !in_quote,
+            b'{' if !in_quote => {
+                // Jump over the literal, whose content is arbitrary.
+                let digits = frame[pos + 1..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let octets = std::str::from_utf8(&frame[pos + 1..=pos + digits])
+                    .ok()
+                    .and_then(|digits| digits.parse::<usize>().ok())
+                    .unwrap_or(0);
+                pos = pos.saturating_add(digits + 3).saturating_add(octets);
+            }
+            b' ' | b'(' if !in_quote && strip_prefix_ci(&frame[pos + 1..], ITEM).is_some() => {
+                let Some(len) = frame[pos + 1..].iter().position(|byte| *byte == b')') else {
+                    return frame;
+                };
+                let mut end = pos + 1 + len + 1;
+                let start = if byte == b' ' {
+                    pos
+                } else {
+                    // First item: also drop the separator that follows it.
+                    end += usize::from(frame.get(end) == Some(&b' '));
+                    pos + 1
+                };
+                frame.drain(start..end);
+                return frame;
+            }
+            _ => {}
         }
-        match tokio::time::timeout(deadline - now, events.recv()).await {
-            Ok(Ok(frame)) => {
-                if frame.starts_with(b"+") {
-                    return Ok(());
-                }
-                // Otherwise it's an unrelated untagged frame — keep waiting.
-            }
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err(ClientError::ConnectionClosed);
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                // We may have missed the continuation — the dispatcher's
-                // bound is generous, but treat lag as a protocol error
-                // rather than guessing.
-                return Err(ClientError::CommandFailed(
-                    "broadcast lagged; continuation may have been missed".into(),
-                ));
-            }
-            Err(_) => return Err(ClientError::Timeout),
-        }
+        pos += 1;
     }
+    frame
 }
 
 // --- Tests -------------------------------------------------------------

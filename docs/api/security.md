@@ -43,3 +43,12 @@ handling credentials in an Android application.
   Kotlin objects.
 - Persist only public trust material. Treat TOFU, Autocrypt, WKD, and imported
   CA candidates as untrusted until application policy explicitly accepts them.
+- `signatureStatus = VALID` alone does not mean that the displayed message is
+  authentic. Check `trustStatus` or `policyStatus`: a signature may cover only
+  one attached part, or belong to someone other than the displayed sender.
+- Revocation checking understands only plain-text status responses. It does not
+  parse real OCSP responses or CRLs, so do not rely on it for public CAs; with
+  `HARD_FAIL` such responses fail the policy.
+- S/MIME `enveloped-data` (AES-CBC) is decrypted for compatibility but has no
+  integrity protection, and `errors` says so. Do not load remote content from
+  such messages, because modified ciphertext can leak the decrypted text.

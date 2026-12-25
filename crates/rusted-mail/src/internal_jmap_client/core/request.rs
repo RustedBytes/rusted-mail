@@ -476,19 +476,9 @@ impl Arguments {
 impl<'x> Request<'x> {
     pub fn new(client: &'x Client) -> Self {
         Request {
-            using: vec![
-                URI::Core,
-                URI::Mail,
-                URI::Submission,
-                URI::VacationResponse,
-                URI::Contacts,
-                URI::Calendars,
-                URI::WebSocket,
-                URI::Sieve,
-                URI::Blob,
-                URI::Quota,
-                URI::Principals,
-            ],
+            // Servers reject requests naming a capability they do not support
+            // (RFC 8620 section 3.6.1), so other methods add theirs on demand.
+            using: vec![URI::Core, URI::Mail],
             method_calls: vec![],
             created_ids: None,
             account_id: client.default_account_id().to_string(),

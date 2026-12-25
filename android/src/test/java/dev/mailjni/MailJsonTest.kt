@@ -598,4 +598,29 @@ class MailJsonTest {
         assertEquals(CryptoTrustStatus.UNKNOWN, summary.crypto.trustStatus)
         assertEquals(CryptoPolicyStatus.NOT_CONFIGURED, summary.crypto.policyStatus)
     }
+
+    @Test
+    fun serializesJmapEmailQueryOrderingAndPaging() {
+        val defaults = JSONObject(MailJson.jmapEmailQueryRequest(JmapEmailQueryRequest()))
+        assertEquals(false, defaults.getBoolean("descending"))
+        assertEquals(false, defaults.has("position"))
+        assertEquals(false, defaults.has("limit"))
+
+        val json = JSONObject(
+            MailJson.jmapEmailQueryRequest(
+                JmapEmailQueryRequest(
+                    sort = listOf(JmapEmailSort.RECEIVED_AT),
+                    descending = true,
+                    position = 50,
+                    limit = 25,
+                    calculateTotal = true
+                )
+            )
+        )
+        assertEquals("RECEIVED_AT", json.getJSONArray("sort").getString(0))
+        assertEquals(true, json.getBoolean("descending"))
+        assertEquals(50, json.getInt("position"))
+        assertEquals(25, json.getInt("limit"))
+        assertEquals(true, json.getBoolean("calculateTotal"))
+    }
 }

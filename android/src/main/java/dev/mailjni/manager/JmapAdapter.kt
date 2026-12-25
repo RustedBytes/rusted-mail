@@ -59,7 +59,9 @@ internal class JmapAdapter(
         val result = requireClient().queryEmails(
             JmapEmailQueryRequest(
                 inMailbox = mailboxId,
-                sort = listOf(JmapEmailSort.RECEIVED_AT)
+                sort = listOf(JmapEmailSort.RECEIVED_AT),
+                descending = true,
+                limit = DEFAULT_SYNC_LIMIT
             )
         )
         val messages = result.ids
@@ -79,7 +81,12 @@ internal class JmapAdapter(
     }
 
     override suspend fun search(request: UnifiedSearchRequest): List<UnifiedMessageSummary> {
-        val result = requireClient().queryEmails(request.toJmapEmailQueryRequest())
+        val result = requireClient().queryEmails(
+            request.toJmapEmailQueryRequest().copy(
+                descending = true,
+                limit = request.limit.coerceAtLeast(0)
+            )
+        )
         val fallbackMailboxId = request.mailboxId.orEmpty()
         return result.ids
             .take(request.limit.coerceAtLeast(0))

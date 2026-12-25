@@ -1,5 +1,6 @@
 use super::*;
 use crate::internal_imap::client::{Flag, SearchKey, SearchQuery, StoreAction, Tls};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 async fn read_cmd_tag(server: &mut tokio::io::DuplexStream) -> String {

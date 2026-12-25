@@ -68,8 +68,9 @@ internal fun UnifiedSearchRequest.toJmapEmailQueryRequest(): JmapEmailQueryReque
             else -> null
         },
         hasAttachment = hasAttachment,
-        after = afterTimestampMs,
-        before = beforeTimestampMs,
+        // JMAP requests take whole seconds; round outwards so no match is lost.
+        after = afterTimestampMs?.let { Math.floorDiv(it, 1000L) },
+        before = beforeTimestampMs?.let { Math.floorDiv(it + 999L, 1000L) },
         minSize = larger,
         maxSize = smaller,
         sort = listOf(JmapEmailSort.RECEIVED_AT)

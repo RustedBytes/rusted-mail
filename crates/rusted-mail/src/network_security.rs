@@ -302,10 +302,19 @@ fn restricted_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.octets()[0] == 0
+        // Shared address space (RFC 6598), 100.64.0.0/10.
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
 }
 
 fn restricted_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
+    // Both forms reach the embedded IPv4 address: IPv4-mapped directly, and
+    // 64:ff9b::/96 through a NAT64 gateway.
+    let nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if nat64 || ip.to_ipv4_mapped().is_some() {
+        let [.., a, b, c, d] = ip.octets();
+        return restricted_ipv4(Ipv4Addr::new(a, b, c, d));
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -380,6 +389,33 @@ mod tests {
                 "host unexpectedly passed validation: {value}"
             );
         }
+    }
+
+    #[test]
+    fn restricted_ip_sees_through_ipv4_in_ipv6_forms() {
+        for value in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "::ffff:100.64.0.1",
+        ] {
+            assert!(is_restricted_ip(value.parse().unwrap()), "{value}");
+        }
+        for value in [
+            "::ffff:93.184.216.34",
+            "64:ff9b::93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_restricted_ip(value.parse().unwrap()), "{value}");
+        }
+        assert!(parse_public_https_url("https://[::ffff:127.0.0.1]/", "url").is_err());
+        assert!(validate_public_hostname("::ffff:10.0.0.1", "host").is_err());
     }
 
     #[tokio::test]

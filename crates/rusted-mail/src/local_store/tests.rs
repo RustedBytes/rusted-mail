@@ -450,3 +450,141 @@ fn revocation_response_parser_classifies_mock_statuses() {
         CryptoRevocationStatus::Unsupported
     );
 }
+
+#[test]
+fn offline_move_does_not_shadow_a_message_already_cached_in_the_target() {
+    let mut moved = record("account-1", "INBOX", 1);
+    moved.subject = Some("moved".to_string());
+    let mut archived = record("account-1", "Archive", 1);
+    archived.subject = Some("archived".to_string());
+    let mut snapshot = StoreSnapshot {
+        messages: vec![moved, record("account-1", "INBOX", 2), archived],
+        ..StoreSnapshot::default()
+    };
+    let mut operation = operation(OfflineOperationKind::Move);
+    operation.target_mailbox = Some("Archive".to_string());
+
+    apply_local_projection(&mut snapshot, &operation);
+
+    let mut archive: Vec<_> = snapshot
+        .messages
+        .iter()
+        .map(|message| {
+            (
+                message.mailbox.as_str(),
+                message.uid,
+                message.subject.as_deref(),
+            )
+        })
+        .collect();
+    archive.sort_unstable();
+    assert_eq!(
+        archive,
+        [("Archive", 1, Some("archived")), ("Archive", 2, None)]
+    );
+
+    // Moving to the same mailbox must not treat messages as their own collision.
+    operation.mailbox = "Archive".to_string();
+    apply_local_projection(&mut snapshot, &operation);
+    assert_eq!(snapshot.messages.len(), 2);
+}
+
+async fn turso_test_store(name: &str) -> (PathBuf, Arc<TursoStore>) {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-mail-{name}-{}-{}.db",
+        std::process::id(),
+        now_ms()
+    ));
+    let store = open_turso_local(&TursoStoreConfig {
+        path: Some(path.to_string_lossy().into_owned()),
+        hex_key: Some("0123456789abcdef".repeat(4)),
+        cipher: "aegis256".to_string(),
+        cloud: None,
+    })
+    .await
+    .unwrap();
+    (path, Arc::new(store))
+}
+
+fn remove_turso_test_store(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-info"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+fn snapshot_with_messages(count: u32) -> StoreSnapshot {
+    StoreSnapshot {
+        messages: (1..=count)
+            .map(|uid| record("account-1", "INBOX", uid))
+            .collect(),
+        operations: vec![operation(OfflineOperationKind::MarkRead)],
+        ..StoreSnapshot::default()
+    }
+}
+
+async fn write_test_snapshot(
+    store: &Arc<TursoStore>,
+    snapshot: StoreSnapshot,
+) -> Result<(), MailJniError> {
+    write_snapshot_to_backend(
+        LOCAL_STORE_IO.lock().await,
+        &StoreBackend::Turso(Arc::clone(store)),
+        snapshot,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn failed_turso_write_keeps_the_previous_snapshot() {
+    let (path, store) = turso_test_store("rollback").await;
+    write_test_snapshot(&store, snapshot_with_messages(3))
+        .await
+        .unwrap();
+
+    // The last table written is missing, so the write fails after the message
+    // and operation tables were already replaced.
+    let drop_policies = "ALTER TABLE crypto_trust_policies RENAME TO hidden";
+    store.conn.execute(drop_policies, ()).await.unwrap();
+    write_test_snapshot(&store, StoreSnapshot::default())
+        .await
+        .unwrap_err();
+    let restore_policies = "ALTER TABLE hidden RENAME TO crypto_trust_policies";
+    store.conn.execute(restore_policies, ()).await.unwrap();
+
+    let snapshot = read_turso_snapshot(&store).await.unwrap();
+    assert_eq!(snapshot.messages.len(), 3);
+    assert_eq!(snapshot.operations.len(), 1);
+    write_test_snapshot(&store, snapshot_with_messages(1))
+        .await
+        .unwrap();
+    remove_turso_test_store(&path);
+}
+
+#[tokio::test]
+async fn cancelled_turso_write_stays_atomic_and_leaves_the_store_usable() {
+    let (path, store) = turso_test_store("cancel").await;
+    write_test_snapshot(&store, snapshot_with_messages(3))
+        .await
+        .unwrap();
+
+    for polls in 1..20 {
+        let mut write = Box::pin(write_test_snapshot(&store, snapshot_with_messages(40)));
+        for _ in 0..polls {
+            if futures_util::poll!(&mut write).is_ready() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(write);
+
+        let _guard = LOCAL_STORE_IO.lock().await;
+        assert!(store.conn.is_autocommit().unwrap());
+        let snapshot = read_turso_snapshot(&store).await.unwrap();
+        assert!([3, 40].contains(&snapshot.messages.len()));
+        assert_eq!(snapshot.operations.len(), 1);
+    }
+    write_test_snapshot(&store, snapshot_with_messages(1))
+        .await
+        .unwrap();
+    remove_turso_test_store(&path);
+}

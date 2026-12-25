@@ -23,8 +23,9 @@ pub(crate) fn search_query_from_request(
     request: &SearchRequest,
 ) -> Result<SearchQuery, MailJniError> {
     let mut keys = Vec::with_capacity(search_key_capacity(request));
+    validate_search_text(&request.query)?;
     push_legacy_search_query(&mut keys, &request.query);
-    push_search_text_keys(&mut keys, request);
+    push_search_text_keys(&mut keys, request)?;
     push_search_flag_keys(&mut keys, request);
     push_search_date_keys(&mut keys, request)?;
     push_search_size_keys(&mut keys, request);
@@ -41,7 +42,21 @@ fn search_key_capacity(request: &SearchRequest) -> usize {
     1 + request.keywords.len() + request.unkeywords.len()
 }
 
-fn push_search_text_keys(keys: &mut Vec<SearchKey>, request: &SearchRequest) {
+/// CR, LF and NUL cannot occur in the text being searched, and must not reach
+/// the command line.
+fn validate_search_text(value: &str) -> Result<(), MailJniError> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(MailJniError::InvalidRequest(
+            "search text must not contain CR, LF, or NUL".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn push_search_text_keys(
+    keys: &mut Vec<SearchKey>,
+    request: &SearchRequest,
+) -> Result<(), MailJniError> {
     let fields: [OptionalSearchField<'_>; 5] = [
         (&request.from, SearchKey::From),
         (&request.to, SearchKey::To),
@@ -51,9 +66,11 @@ fn push_search_text_keys(keys: &mut Vec<SearchKey>, request: &SearchRequest) {
     ];
     for (value, make_key) in fields {
         if let Some(value) = non_empty_option(value.as_deref()) {
+            validate_search_text(value)?;
             keys.push(make_key(value.to_string()));
         }
     }
+    Ok(())
 }
 
 fn push_search_flag_keys(keys: &mut Vec<SearchKey>, request: &SearchRequest) {
@@ -224,13 +241,14 @@ fn imap_month_number(value: &str) -> Option<u8> {
     }
 }
 
+/// ATOM-CHAR of RFC 3501 §9, plus `]`, which servers accept in keywords.
+pub(crate) fn is_atom_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\')
+}
+
 fn validate_search_atom(value: &str) -> Result<String, MailJniError> {
     let value = value.trim();
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| byte <= b' ' || matches!(byte, b'(' | b')' | b'{' | b'"' | b'\\'))
-    {
+    if value.is_empty() || value.bytes().any(|byte| !is_atom_byte(byte)) {
         return Err(MailJniError::InvalidRequest(
             "search keyword must be a non-empty IMAP atom".to_string(),
         ));
@@ -280,7 +298,7 @@ pub(crate) fn validate_sort_charset(charset: &str) -> Result<(), MailJniError> {
     Ok(())
 }
 
-const MAX_EXPANDED_UID_SET_VALUES: usize = 100_000;
+pub(crate) const MAX_EXPANDED_UID_SET_VALUES: usize = 100_000;
 
 pub(crate) fn validate_uid_set(uid_set: &str) -> Result<(), MailJniError> {
     if uid_set.is_empty() {
@@ -340,6 +358,23 @@ fn validate_uid_set_endpoint(endpoint: &str) -> Result<(), MailJniError> {
         ));
     }
     Ok(())
+}
+
+/// Render UIDs as an IMAP sequence set, merging consecutive ones into ranges.
+pub(crate) fn compact_uid_set(mut uids: Vec<u32>) -> String {
+    uids.sort_unstable();
+    uids.dedup();
+    uids.chunk_by(|left, right| left.checked_add(1) == Some(*right))
+        .filter_map(|run| Some((run.first()?, run.last()?)))
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}:{last}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub(crate) fn uid_set_difference(

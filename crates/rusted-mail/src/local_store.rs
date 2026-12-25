@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest as Sha1Digest, Sha1};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::warn;
 use turso::{Connection, EncryptionOpts, params};
 
@@ -410,16 +410,72 @@ async fn read_snapshot_from_backend(backend: &StoreBackend) -> Result<StoreSnaps
 }
 
 async fn write_snapshot_to_backend(
+    guard: MutexGuard<'static, ()>,
     backend: &StoreBackend,
-    snapshot: &StoreSnapshot,
+    snapshot: StoreSnapshot,
 ) -> Result<(), MailJniError> {
     match backend {
-        StoreBackend::Json(path) => write_snapshot_at(path, snapshot),
+        StoreBackend::Json(path) => write_snapshot_at(path, &snapshot),
         StoreBackend::Turso(store) => {
-            write_turso_snapshot(store, snapshot).await?;
-            after_turso_write(store).await
+            commit_turso_write(guard, Arc::clone(store), |store| async move {
+                write_turso_snapshot(&store, &snapshot).await
+            })
+            .await
         }
     }
+}
+
+/// Runs `write` in one transaction, then publishes it to a remote-only store.
+///
+/// The work owns the store guard and runs in its own task, so a caller that is
+/// cancelled mid-write can neither leave the shared connection inside an open
+/// transaction nor let another operation use it early.
+async fn commit_turso_write<F, Fut>(
+    guard: MutexGuard<'static, ()>,
+    store: Arc<TursoStore>,
+    write: F,
+) -> Result<(), MailJniError>
+where
+    F: FnOnce(Arc<TursoStore>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), MailJniError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _store_guard = guard;
+        // Only a panicking writer can leave a transaction open.
+        rollback_open_transaction(&store.conn).await?;
+        store
+            .conn
+            .execute("BEGIN", ())
+            .await
+            .map_err(map_turso_error)?;
+        let result = match write(Arc::clone(&store)).await {
+            Ok(()) => store
+                .conn
+                .execute("COMMIT", ())
+                .await
+                .map(|_| ())
+                .map_err(map_turso_error),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            if let Err(rollback_error) = rollback_open_transaction(&store.conn).await {
+                warn!(error = %rollback_error, "failed to roll back local store write");
+            }
+            return Err(error);
+        }
+        after_turso_write(&store).await
+    })
+    .await
+    .map_err(|e| MailJniError::Internal(format!("local store write task failed: {e}")))?
+}
+
+async fn rollback_open_transaction(conn: &Connection) -> Result<(), MailJniError> {
+    if !conn.is_autocommit().map_err(map_turso_error)? {
+        conn.execute("ROLLBACK", ())
+            .await
+            .map_err(map_turso_error)?;
+    }
+    Ok(())
 }
 
 // The enabled feature variant awaits a remote pull.
@@ -452,10 +508,10 @@ async fn update_locked_snapshot<T, F>(backend: &StoreBackend, action: F) -> Resu
 where
     F: FnOnce(&mut StoreSnapshot) -> Result<T, MailJniError>,
 {
-    let _store_guard = LOCAL_STORE_IO.lock().await;
+    let store_guard = LOCAL_STORE_IO.lock().await;
     let mut snapshot = read_snapshot_from_backend(backend).await?;
     let value = action(&mut snapshot)?;
-    write_snapshot_to_backend(backend, &snapshot).await?;
+    write_snapshot_to_backend(store_guard, backend, snapshot).await?;
     Ok(value)
 }
 

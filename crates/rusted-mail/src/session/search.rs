@@ -8,6 +8,9 @@ use super::{
     thread_algorithm_from_request, with_session,
 };
 
+/// RFC 2177 §3 advises to re-issue IDLE at least every 29 minutes.
+const IDLE_RENEWAL_INTERVAL: Duration = Duration::from_secs(28 * 60);
+
 pub async fn search_messages(
     session_id: i64,
     request_json: String,
@@ -167,8 +170,13 @@ pub async fn wait_for_mailbox_changes(
         let mut locked = session.lock().await;
         select_mailbox_locked(&mut locked, &request.mailbox, true).await?;
         let selected = selected_mut(&mut locked)?;
-        let (changes, timed_out) =
-            collect_mailbox_changes(selected, request.timeout_ms, request.max_events).await?;
+        let (changes, timed_out) = collect_mailbox_changes(
+            selected,
+            request.timeout_ms,
+            request.max_events,
+            IDLE_RENEWAL_INTERVAL,
+        )
+        .await?;
         info!(
             session_id,
             mailbox = %request.mailbox,
@@ -199,32 +207,47 @@ fn validate_idle_request(request: &IdleRequest) -> Result<(), MailJniError> {
     Ok(())
 }
 
-async fn collect_mailbox_changes(
+pub(super) async fn collect_mailbox_changes(
     selected: &mut SelectedSession,
     timeout_ms: u64,
     max_events: usize,
+    renewal_interval: Duration,
 ) -> Result<(Vec<crate::models::MailboxChangeEvent>, bool), MailJniError> {
     let mut events = selected.events();
-    let idle = selected.idle().await.map_err(map_imap_error)?;
-    let (changes, timed_out) = receive_mailbox_events(&mut events, timeout_ms, max_events).await?;
-    idle.stop().await.map_err(map_imap_error)?;
-    Ok((changes, timed_out))
+    let mut remaining = Duration::from_millis(timeout_ms);
+    let mut changes = Vec::new();
+    loop {
+        // Subscribed only once, so events between two IDLEs are kept.
+        let idle = selected.idle().await.map_err(map_imap_error)?;
+        let wait = remaining.min(renewal_interval);
+        let started = tokio::time::Instant::now();
+        let timed_out = receive_mailbox_events(&mut events, wait, max_events, &mut changes).await?;
+        idle.stop().await.map_err(map_imap_error)?;
+        remaining = remaining.saturating_sub(started.elapsed());
+        if !timed_out || remaining.is_zero() {
+            return Ok((changes, timed_out));
+        }
+        debug!("renewing IDLE");
+    }
 }
 
+/// Append events to `changes` until there are `max_events` of them. Returns
+/// true if `wait` elapsed before that.
 async fn receive_mailbox_events(
     events: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
-    timeout_ms: u64,
+    wait: Duration,
     max_events: usize,
-) -> Result<(Vec<crate::models::MailboxChangeEvent>, bool), MailJniError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut changes = Vec::new();
+    changes: &mut Vec<crate::models::MailboxChangeEvent>,
+) -> Result<bool, MailJniError> {
+    let started = tokio::time::Instant::now();
     while changes.len() < max_events {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok((changes, true));
+        let left = wait.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(true);
         }
-        let recv = tokio::sync::broadcast::Receiver::recv(events);
-        match tokio::time::timeout(deadline - now, recv).await {
+        match tokio::time::timeout(left, events.recv()).await {
+            // `+ idling` only acknowledges the IDLE command itself.
+            Ok(Ok(raw)) if raw.starts_with(b"+") => {}
             Ok(Ok(raw)) => changes.push(mailbox_change_event(&raw)),
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
@@ -232,8 +255,8 @@ async fn receive_mailbox_events(
                     "IMAP event stream closed".to_string(),
                 ));
             }
-            Err(_) => return Ok((changes, true)),
+            Err(_) => return Ok(true),
         }
     }
-    Ok((changes, false))
+    Ok(false)
 }

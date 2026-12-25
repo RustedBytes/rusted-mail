@@ -4,11 +4,12 @@ use super::{
     ComposedOutboundMessage, Credential, Duration, ForwardRequest, ImapState, MailJniError,
     MailSession, ReplyRequest, RuntimeConfig, SaveDraftResult, SendAndSaveResult, SendRequest,
     SendResult, ServerConfig, SmtpSendError, SocketAddr, SpecialFolderAction,
-    compose_outbound_message, compose_send_and_save_message, debug, decode_custom_trust_anchors,
-    ensure_authenticated, ensure_message_size, forward_to_send_request, info, map_imap_error,
-    prepare_send_request_runtime_policy, refresh_oauth_access_token, reply_to_send_request,
-    resolve_runtime_host_socket_addrs, resolve_special_folder, runtime_config,
-    send_smtp_over_vetted_addrs, validate_account_runtime_policy, warn, with_session,
+    compose_draft_message, compose_outbound_message, compose_send_and_save_message, debug,
+    decode_custom_trust_anchors, ensure_authenticated, ensure_message_size,
+    forward_to_send_request, info, map_imap_error, prepare_send_request_runtime_policy,
+    refresh_oauth_access_token, reply_to_send_request, resolve_runtime_host_socket_addrs,
+    resolve_special_folder, runtime_config, send_smtp_over_vetted_addrs,
+    validate_account_runtime_policy, warn, with_session,
 };
 
 pub async fn send_mail(session_id: i64, send_json: String) -> Result<SendResult, MailJniError> {
@@ -65,20 +66,28 @@ async fn send_and_save_request(
 ) -> Result<SendAndSaveResult, MailJniError> {
     let config = runtime_config().lock().await.clone();
     let request = prepare_send_request_runtime_policy(request, &config)?;
+    // Resolve the folder first: failing after delivery would make callers
+    // retry a message that recipients already received.
+    let sent_mailbox = resolve_special_folder(session_id, SpecialFolderAction::Sent).await?;
     let (send_result, raw) = with_session(session_id, |session| async move {
         let mut locked = session.lock().await;
         send_and_save_locked(session_id, &mut locked, request, &config).await
     })
     .await?;
-    let sent_copy =
-        append_raw_to_special_folder(session_id, raw, SpecialFolderAction::Sent, "sent copy")
-            .await?;
+    let (appended, append_response) =
+        match append_raw(session_id, raw, sent_mailbox.clone(), "sent copy").await {
+            Ok(sent_copy) => (sent_copy.appended, sent_copy.response),
+            Err(error) => {
+                warn!(session_id, error = %error, "message sent but the sent copy was not saved");
+                (false, error.to_string())
+            }
+        };
     Ok(SendAndSaveResult {
         accepted: send_result.accepted,
         smtp_response: send_result.response,
-        sent_mailbox: sent_copy.mailbox,
-        appended: sent_copy.appended,
-        append_response: sent_copy.response,
+        sent_mailbox,
+        appended,
+        append_response,
     })
 }
 
@@ -185,24 +194,21 @@ async fn send_smtp_with_refresh(
     let addrs =
         resolve_runtime_host_socket_addrs(&smtp.host, "smtp.host", smtp.port, &config).await?;
     let trust_anchors = decode_custom_trust_anchors(&config)?;
-    match tokio::time::timeout(
+    match send_smtp_over_vetted_addrs(
+        &locked.account,
+        smtp,
+        &config.sending.allowed_smtp_auth_mechanisms,
+        &addrs,
+        &composed,
         timeout,
-        send_smtp_over_vetted_addrs(
-            &locked.account,
-            smtp,
-            &config.sending.allowed_smtp_auth_mechanisms,
-            &addrs,
-            &composed,
-            timeout,
-            &trust_anchors,
-        ),
+        &trust_anchors,
     )
     .await
     {
-        Err(_) => Err(MailJniError::Network("SMTP send timed out".to_string())),
-        Ok(Ok(response)) => Ok(smtp_response_text(&response)),
-        Ok(Err(SmtpSendError::InvalidRequest(error))) => Err(error),
-        Ok(Err(SmtpSendError::Smtp(error))) => {
+        Ok(response) => Ok(smtp_response_text(&response)),
+        Err(SmtpSendError::Other(error)) => Err(error),
+        Err(SmtpSendError::Smtp(error)) => Err(MailJniError::Server(error.to_string())),
+        Err(SmtpSendError::Auth(error)) => {
             retry_oauth_smtp_send(locked, smtp, addrs, composed, timeout, error).await
         }
     }
@@ -219,7 +225,7 @@ async fn retry_oauth_smtp_send(
     if !matches!(locked.account.credential, Credential::OAuth { .. }) {
         return Err(MailJniError::Server(error.to_string()));
     }
-    warn!(error = %error, "SMTP send failed with OAuth credential; requesting refreshed token");
+    warn!(error = %error, "SMTP OAuth authentication failed; requesting refreshed token");
     let Some(new_token) =
         refresh_oauth_access_token(&locked.account.email, &locked.account.username)
     else {
@@ -230,23 +236,21 @@ async fn retry_oauth_smtp_send(
     };
     let config = runtime_config().lock().await.clone();
     let trust_anchors = decode_custom_trust_anchors(&config)?;
-    let response = tokio::time::timeout(
+    let response = send_smtp_over_vetted_addrs(
+        &locked.account,
+        smtp,
+        &config.sending.allowed_smtp_auth_mechanisms,
+        &addrs,
+        &composed,
         timeout,
-        send_smtp_over_vetted_addrs(
-            &locked.account,
-            smtp,
-            &config.sending.allowed_smtp_auth_mechanisms,
-            &addrs,
-            &composed,
-            timeout,
-            &trust_anchors,
-        ),
+        &trust_anchors,
     )
     .await
-    .map_err(|_| MailJniError::Network("SMTP send timed out".to_string()))?
     .map_err(|error| match error {
-        SmtpSendError::InvalidRequest(error) => error,
-        SmtpSendError::Smtp(error) => MailJniError::Server(error.to_string()),
+        SmtpSendError::Other(error) => error,
+        SmtpSendError::Auth(error) | SmtpSendError::Smtp(error) => {
+            MailJniError::Server(error.to_string())
+        }
     })?;
     Ok(smtp_response_text(&response))
 }
@@ -312,20 +316,19 @@ async fn append_request_to_special_folder(
             operation = operation_name,
             "appending composed message"
         );
-        let bytes = compose_outbound_message(&locked.account, request)?.raw;
+        let bytes = compose_draft_message(&locked.account, request)?.raw;
         ensure_message_size(bytes.len(), &config)?;
         append_raw_to_mailbox_locked(session_id, &mut locked, target, operation_name, bytes).await
     })
     .await
 }
 
-async fn append_raw_to_special_folder(
+async fn append_raw(
     session_id: i64,
     raw: Vec<u8>,
-    action: SpecialFolderAction,
+    target: String,
     operation_name: &'static str,
 ) -> Result<SaveDraftResult, MailJniError> {
-    let target = resolve_special_folder(session_id, action).await?;
     with_session(session_id, |session| async move {
         let mut locked = session.lock().await;
         append_raw_to_mailbox_locked(session_id, &mut locked, target, operation_name, raw).await

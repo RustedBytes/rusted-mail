@@ -1,4 +1,6 @@
-// IMAP session: authentication.\n\n#[tokio::test]
+// IMAP session: authentication.
+
+#[tokio::test]
 async fn test_session_login() {
     let (client_io, mut server_io) = duplex(1024);
     let session = unauth_session(client_io);
@@ -336,3 +338,66 @@ async fn test_authenticate_xoauth2_requires_capability() {
     }
 }
 
+
+#[tokio::test]
+async fn test_login_is_not_sent_when_disabled() {
+    let (client_io, _server_io) = duplex(1024);
+    let session = unauth_session_with_caps(
+        client_io,
+        Capabilities::from_atoms(&["IMAP4rev1", "LOGINDISABLED"]),
+    );
+    assert!(matches!(
+        session.login("user", Password::new("pass")).await,
+        Err(ClientError::UnsupportedCapability("LOGIN"))
+    ));
+}
+
+#[tokio::test]
+async fn test_authenticate_rejected_before_continuation_fails_promptly() {
+    let (client_io, mut server_io) = duplex(1024);
+    let session = unauth_session(client_io);
+    let password = Password::new("pass");
+    let server = async {
+        let command = read_command(&mut server_io).await;
+        let tag = command.split_whitespace().next().unwrap();
+        let reply = format!("{tag} NO unsupported mechanism\r\n");
+        server_io.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session.authenticate_plain("user", &password), server)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ClientError::CommandFailed(_))));
+}
+
+#[tokio::test]
+async fn test_xoauth2_error_challenge_is_answered() {
+    let (client_io, mut server_io) = duplex(1024);
+    let session = unauth_session_with_caps(
+        client_io,
+        Capabilities::from_atoms(&["IMAP4rev1", "AUTH=XOAUTH2"]),
+    );
+    let token = OAuthToken::new("expired");
+    let server = async {
+        let command = read_command(&mut server_io).await;
+        let tag = command.split_whitespace().next().unwrap();
+        server_io.write_all(b"+ \r\n").await.unwrap();
+        read_command(&mut server_io).await;
+        server_io
+            .write_all(b"+ eyJzdGF0dXMiOiI0MDAifQ==\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_command(&mut server_io).await, "\r\n");
+        let reply = format!("{tag} NO SASL authentication failed\r\n");
+        server_io.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session.authenticate_xoauth2("user", &token), server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(ClientError::CommandFailed(text)) if text.contains("SASL")),
+    );
+}

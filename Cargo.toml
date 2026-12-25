@@ -11,8 +11,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 authors = ["Yehor Smoliakov"]
 repository = "https://github.com/RustedBytes/rusted-mail"
-homepage = "https://github.com/RustedBytes/rusted-mail"
 license = "MIT"

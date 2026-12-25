@@ -255,7 +255,7 @@ class MailManagerTest {
             mailboxIds = listOf("mbx-1"),
             keywords = listOf("\$seen", "\$flagged"),
             size = 4096,
-            receivedAt = 1_700_000_000_000,
+            receivedAt = 1_700_000_000,
             sentAt = null,
             messageId = listOf("message-id"),
             inReplyTo = emptyList(),

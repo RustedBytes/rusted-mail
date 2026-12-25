@@ -1,4 +1,6 @@
-// S/MIME: verification.\n\n#[test]
+// S/MIME: verification.
+
+#[test]
 fn rejects_signing_with_certificate_that_does_not_match_private_key() {
     let (cert, _) = generated_material("cert-owner.example");
     let (_, other_private_key) = generated_material("other-key.example");
@@ -106,7 +108,7 @@ fn signs_smime_and_verifies_with_supplied_trust_anchor() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
 
     assert_eq!(
         status.signature_status,
@@ -125,7 +127,7 @@ fn verifies_smime_signature_attached_as_nested_part() {
 
     assert!(contains_signed_data(&wrapped));
 
-    let status = verify_raw(
+    let verified = verify_raw(
         &wrapped,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -138,10 +140,12 @@ fn verifies_smime_signature_attached_as_nested_part() {
     );
 
     assert_eq!(
-        status.signature_status,
+        verified.status.signature_status,
         CryptoSignatureStatus::Valid,
-        "{status:?}"
+        "{:?}",
+        verified.status
     );
+    assert!(!verified.covers_message);
 }
 
 #[test]
@@ -165,7 +169,7 @@ fn signs_opaque_smime_and_verifies_with_supplied_trust_anchor() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
 
     assert_eq!(
         status.signature_status,
@@ -183,7 +187,7 @@ fn verifies_opaque_smime_signature_attached_as_nested_part() {
 
     assert!(contains_signed_data(&wrapped));
 
-    let status = verify_raw(
+    let verified = verify_raw(
         &wrapped,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -196,10 +200,12 @@ fn verifies_opaque_smime_signature_attached_as_nested_part() {
     );
 
     assert_eq!(
-        status.signature_status,
+        verified.status.signature_status,
         CryptoSignatureStatus::Valid,
-        "{status:?}"
+        "{:?}",
+        verified.status
     );
+    assert!(!verified.covers_message);
 }
 
 #[test]
@@ -207,7 +213,7 @@ fn smime_verification_reports_certificate_sha256_signer_id() {
     let (crypto, cert, _) = smime_crypto(OutboundCryptoMode::Sign);
     let protected = protect(raw_message(), &crypto).expect("sign opaque S/MIME message");
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -245,7 +251,7 @@ fn smime_trust_status_accepts_certificate_sha256_signer_id() {
         require_valid_signature: false,
         require_trusted_signer: false,
     };
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
     let fingerprint = status
         .signer_ids
         .iter()
@@ -282,7 +288,7 @@ fn signs_opaque_smime_with_p256_key() {
     assert!(text.contains("application/pkcs7-mime"));
     assert!(text.contains("smime-type=signed-data"));
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -313,7 +319,7 @@ fn signs_detached_smime_with_p384_key() {
     assert!(text.contains("multipart/signed"));
     assert!(text.contains("micalg=sha-384"));
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -338,7 +344,7 @@ fn rejects_expired_direct_leaf_smime_signer_certificate() {
     let crypto = smime_crypto_with_material(OutboundCryptoMode::Sign, cert.clone(), private_key);
     let protected = protect(raw_message(), &crypto).expect("sign expired-cert S/MIME message");
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -370,7 +376,7 @@ fn rejects_not_yet_valid_direct_leaf_smime_signer_certificate() {
     let crypto = smime_crypto_with_material(OutboundCryptoMode::Sign, cert.clone(), private_key);
     let protected = protect(raw_message(), &crypto).expect("sign future-cert S/MIME message");
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],
@@ -414,7 +420,7 @@ fn reports_invalid_for_tampered_smime_signature() {
         require_trusted_signer: false,
     };
 
-    let status = verify_raw(&protected, &verification);
+    let status = verify_status(&protected, &verification);
 
     assert_eq!(status.signature_status, CryptoSignatureStatus::Invalid);
 }
@@ -433,7 +439,7 @@ fn reports_unknown_key_for_smime_signature_without_matching_anchor() {
         require_trusted_signer: false,
     };
 
-    let status = verify_raw(&protected.raw, &verification);
+    let status = verify_status(&protected.raw, &verification);
 
     assert_eq!(
         status.signature_status,
@@ -448,7 +454,7 @@ fn verifies_ca_issued_smime_with_supplied_leaf_certificate() {
     let crypto = smime_crypto_with_material(OutboundCryptoMode::Sign, leaf_cert.clone(), leaf_key);
     let protected = protect(raw_message(), &crypto).expect("sign CA-issued S/MIME message");
 
-    let leaf_status = verify_raw(
+    let leaf_status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![leaf_cert],
@@ -465,7 +471,7 @@ fn verifies_ca_issued_smime_with_supplied_leaf_certificate() {
         "{leaf_status:?}"
     );
 
-    let ca_status = verify_raw(
+    let ca_status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![ca_cert],
@@ -483,3 +489,55 @@ fn verifies_ca_issued_smime_with_supplied_leaf_certificate() {
     );
 }
 
+
+#[test]
+fn only_ca_certificates_and_v1_roots_are_trust_anchors() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+
+    fn params(name: &str, is_ca: IsCa, key_usages: Vec<KeyUsagePurpose>) -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = is_ca;
+        params.key_usages = key_usages;
+        params
+    }
+    fn is_anchor(der: &[u8]) -> bool {
+        verification::is_trust_anchor(&Certificate::from_der(der).expect("parse certificate"))
+    }
+    // rcgen only writes version 3, so patch the version field.
+    fn as_v1(der: &[u8]) -> Vec<u8> {
+        let mut der = der.to_vec();
+        let version = der
+            .windows(5)
+            .position(|bytes| bytes == [0xa0, 3, 2, 1, 2])
+            .expect("version field");
+        der[version + 4] = 0;
+        der
+    }
+
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
+    let self_signed = |is_ca, usages| params("Root", is_ca, usages).self_signed(&key).unwrap();
+
+    assert!(is_anchor(self_signed(ca(), vec![]).der()));
+    assert!(is_anchor(
+        self_signed(ca(), vec![KeyUsagePurpose::KeyCertSign]).der()
+    ));
+    assert!(!is_anchor(
+        self_signed(ca(), vec![KeyUsagePurpose::DigitalSignature]).der()
+    ));
+
+    let plain = self_signed(IsCa::NoCa, vec![]);
+    assert!(!is_anchor(plain.der()));
+    assert!(is_anchor(&as_v1(plain.der())));
+
+    let root = params("Root", ca(), vec![]);
+    let issued = params("Leaf", IsCa::NoCa, vec![])
+        .signed_by(&key, &Issuer::from_params(&root, &key))
+        .unwrap();
+    assert!(!is_anchor(&as_v1(issued.der())));
+}

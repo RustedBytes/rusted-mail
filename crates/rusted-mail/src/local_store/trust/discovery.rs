@@ -76,6 +76,11 @@ pub(super) fn tofu_pending_record(
     if !crypto.signed
         || crypto.signature_status != crate::models::CryptoSignatureStatus::Valid
         || crypto.signer_ids.is_empty()
+        // The signed part may have been lifted from someone else's message.
+        || crypto
+            .errors
+            .iter()
+            .any(|error| error == crate::crypto::PARTIAL_SIGNATURE_ERROR)
     {
         return None;
     }
@@ -184,6 +189,11 @@ pub(super) async fn wkd_pending_record(
                     passphrase: None,
                 };
                 let signer_ids = validate_openpgp_public_material(&material)?;
+                if !crate::crypto::openpgp_material_has_email(&material, contact)? {
+                    return Err(MailJniError::Crypto(
+                        "WKD key has no User ID for the requested address".to_string(),
+                    ));
+                }
                 let now = now_ms();
                 return Ok(CryptoTrustRecord {
                     id: format!(

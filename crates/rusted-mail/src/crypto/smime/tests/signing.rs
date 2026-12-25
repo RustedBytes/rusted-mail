@@ -1,4 +1,6 @@
-// S/MIME: signing.\n\n#[test]
+// S/MIME: signing.
+
+#[test]
 fn signs_then_encrypts_smime_message() {
     let (crypto, _, _) = smime_crypto(OutboundCryptoMode::SignAndEncrypt);
     let protected = protect(raw_message(), &crypto).expect("sign and encrypt S/MIME message");
@@ -17,7 +19,7 @@ fn signs_smime_with_encrypted_private_key_material() {
     let protected =
         protect(raw_message(), &crypto).expect("sign S/MIME with encrypted private key");
 
-    let status = verify_raw(
+    let status = verify_status(
         &protected.raw,
         &CryptoVerificationOptions {
             materials: vec![cert],

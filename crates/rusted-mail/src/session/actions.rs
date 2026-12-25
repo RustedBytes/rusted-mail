@@ -1,11 +1,11 @@
 //! Message mutations and mailbox-management operations.
 
 use super::{
-    CopyResult, ImapState, MailJniError, MailboxStatus, SpecialFolderAction, StoreAction,
-    UidSetRequest, Value, ensure_authenticated, imap_rs, info, json, map_imap_error, parse_flag,
-    parse_mailbox_list, run_authenticated_mailbox_command, select_mailbox_locked, selected_mut,
-    special_folder_target, special_folders, store_flag, validate_mailbox_name, validate_uid_set,
-    warn, with_session,
+    ClientError, CopyResult, ImapState, MailJniError, MailboxStatus, SelectedSession,
+    SpecialFolderAction, StoreAction, UidSetRequest, Value, compact_uid_set, ensure_authenticated,
+    imap_rs, info, json, map_imap_error, parse_flag, parse_mailbox_list,
+    run_authenticated_mailbox_command, select_mailbox_locked, selected_mut, special_folder_target,
+    special_folders, store_flag, validate_mailbox_name, validate_uid_set, warn, with_session,
 };
 
 pub async fn select_mailbox(
@@ -90,18 +90,7 @@ pub async fn move_messages(
                     session_id,
                     "server does not advertise MOVE; falling back to UID COPY plus \\Deleted"
                 );
-                session
-                    .uid_copy(&request.uid_set, &target_mailbox)
-                    .await
-                    .map_err(map_imap_error)?;
-                session
-                    .uid_store(
-                        &request.uid_set,
-                        StoreAction::Add,
-                        &[parse_flag("\\Deleted")],
-                    )
-                    .await
-                    .map_err(map_imap_error)?;
+                move_by_copy(session, &request.uid_set, &target_mailbox).await?;
             }
             Err(error) => return Err(map_imap_error(error)),
         }
@@ -114,6 +103,49 @@ pub async fn move_messages(
         Ok(json!({}))
     })
     .await
+}
+
+/// Emulate `UID MOVE` with the steps listed in RFC 6851 §3.3. The messages
+/// are only expunged if UIDPLUS allows to do so selectively.
+async fn move_by_copy(
+    session: &mut SelectedSession,
+    uid_set: &str,
+    target_mailbox: &str,
+) -> Result<(), MailJniError> {
+    // `*` must denote the same messages in every step: one that arrives
+    // after the COPY would otherwise be deleted without having been copied.
+    let uid_set = if uid_set.contains('*') {
+        let uids = session
+            .uid_search_raw(&format!("UID {uid_set}"))
+            .await
+            .map_err(map_imap_error)?;
+        if uids.is_empty() {
+            return Ok(());
+        }
+        compact_uid_set(uids)
+    } else {
+        uid_set.to_string()
+    };
+    session
+        .uid_copy(&uid_set, target_mailbox)
+        .await
+        .map_err(map_imap_error)?;
+    session
+        .uid_store(&uid_set, StoreAction::Add, &[parse_flag("\\Deleted")])
+        .await
+        .map_err(map_imap_error)?;
+    if session.capabilities.uidplus {
+        match session.uid_expunge(&uid_set).await {
+            Ok(_) => {}
+            // The messages are moved as far as the user is concerned, and
+            // reporting a failure would invite a duplicating retry.
+            Err(ClientError::CommandFailed(error)) => {
+                warn!(error = %error, "UID EXPUNGE after move rejected; messages stay \\Deleted");
+            }
+            Err(error) => return Err(map_imap_error(error)),
+        }
+    }
+    Ok(())
 }
 
 pub async fn copy_messages(

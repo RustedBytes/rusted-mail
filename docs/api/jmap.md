@@ -20,10 +20,17 @@ val jmap = JmapClient.open(
 )
 ```
 
-Pass the HTTPS server base URL without a trailing slash. The client appends
-`/.well-known/jmap` to discover the session resource. Private/local targets are
-rejected by default; configure the runtime allowlist before opening the session
-when an enterprise deployment intentionally uses them.
+Pass either the HTTPS server base URL, to which the client appends
+`/.well-known/jmap`, or the full URL of the session resource. A URL with any
+other path is used exactly as given. Same-origin redirects are followed. A
+redirect to another host is refused unless `trustedHosts` lists that host, which
+then receives the account credentials.
+
+Private/local targets are rejected by default, including hosts named by the
+session resource; configure the runtime allowlist before opening the session
+when an enterprise deployment intentionally uses them. The session resource must
+use `https` URLs. Set `defaultAccountId` when the server advertises no primary
+mail account.
 
 Session and mailbox APIs:
 
@@ -44,7 +51,11 @@ val query = jmap.queryEmails(
     JmapEmailQueryRequest(
         inMailbox = "mailbox-id",
         text = "invoice",
-        sort = listOf(JmapEmailSort.RECEIVED_AT)
+        sort = listOf(JmapEmailSort.RECEIVED_AT),
+        descending = true, // newest first; the default is ascending
+        position = 0,
+        limit = 50,
+        calculateTotal = true // otherwise query.total is null
     )
 )
 

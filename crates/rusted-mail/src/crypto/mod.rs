@@ -7,6 +7,8 @@ use crate::models::{
     OutboundCrypto, OutboundCryptoMode,
 };
 
+#[cfg(any(feature = "crypto-openpgp", feature = "crypto-smime"))]
+mod mime_tree;
 #[cfg(feature = "crypto-openpgp")]
 mod openpgp;
 #[cfg(feature = "crypto-smime")]
@@ -20,6 +22,60 @@ pub(crate) struct ProtectedMessage {
 pub(crate) struct DecryptedMessage {
     pub(crate) raw: Vec<u8>,
     pub(crate) status: MessageCryptoStatus,
+}
+
+/// Reported when a signature leaves part of the displayed message unprotected.
+pub(crate) const PARTIAL_SIGNATURE_ERROR: &str =
+    "signature covers only part of the message; other displayed content is not signed";
+#[cfg(any(feature = "crypto-openpgp", feature = "crypto-smime"))]
+const SENDER_MISMATCH_ERROR: &str =
+    "message sender does not match an email address in the signer certificate";
+
+/// A verification result plus the limits on what it says about the message.
+#[cfg(any(feature = "crypto-openpgp", feature = "crypto-smime"))]
+pub(crate) struct VerifiedSignature {
+    pub(crate) status: MessageCryptoStatus,
+    /// The signature protects everything that is displayed.
+    pub(crate) covers_message: bool,
+    /// The signer certificate does not contradict the message sender.
+    pub(crate) sender_matches: bool,
+}
+
+#[cfg(any(feature = "crypto-openpgp", feature = "crypto-smime"))]
+impl VerifiedSignature {
+    pub(crate) fn whole_message(status: MessageCryptoStatus) -> Self {
+        Self {
+            status,
+            covers_message: true,
+            sender_matches: true,
+        }
+    }
+
+    /// Classifies trust and policy. Trust in a signer never extends to content
+    /// or senders that the signature does not vouch for.
+    fn classify(self, verification: Option<&CryptoVerificationOptions>) -> MessageCryptoStatus {
+        let Self {
+            mut status,
+            covers_message,
+            sender_matches,
+        } = self;
+        apply_trust_status(&mut status, verification);
+        if !(covers_message && sender_matches) && status.trust_status == CryptoTrustStatus::Trusted
+        {
+            status.trust_status = CryptoTrustStatus::Untrusted;
+        }
+        apply_policy_status(&mut status, verification);
+        if !sender_matches {
+            status.errors.push(SENDER_MISMATCH_ERROR.to_string());
+        }
+        if !covers_message {
+            status.errors.push(PARTIAL_SIGNATURE_ERROR.to_string());
+            if status.policy_status == CryptoPolicyStatus::Satisfied {
+                status.policy_status = CryptoPolicyStatus::Failed;
+            }
+        }
+        status
+    }
 }
 
 pub(crate) fn protect_outbound(
@@ -51,6 +107,27 @@ pub(crate) fn validate_openpgp_public_material(
         ));
     }
     Ok(Vec::new())
+}
+
+/// Whether an OpenPGP certificate has a valid User ID for `email`.
+#[cfg(feature = "crypto-openpgp")]
+pub(crate) fn openpgp_material_has_email(
+    material: &CryptoKeyMaterial,
+    email: &str,
+) -> Result<bool, MailJniError> {
+    openpgp::cert_has_email(material, email)
+}
+
+/// Without OpenPGP support a certificate cannot be matched to an address, so
+/// it must not be offered as that address's key.
+#[cfg(not(feature = "crypto-openpgp"))]
+pub(crate) fn openpgp_material_has_email(
+    _material: &CryptoKeyMaterial,
+    _email: &str,
+) -> Result<bool, MailJniError> {
+    Err(MailJniError::Crypto(
+        "OpenPGP support requires the crypto-openpgp feature".to_string(),
+    ))
 }
 
 fn validate_outbound_crypto(crypto: &OutboundCrypto) -> Result<(), MailJniError> {
@@ -132,10 +209,7 @@ pub(crate) fn inspect_raw_message_crypto(
         && let Some(options) = verification
         && !options.materials.is_empty()
     {
-        let mut verified = openpgp::verify_raw(raw, options);
-        apply_trust_status(&mut verified, verification);
-        apply_policy_status(&mut verified, verification);
-        return verified;
+        return openpgp::verify_raw(raw, options).classify(verification);
     }
     #[cfg(feature = "crypto-smime")]
     if status.protocol == Some(CryptoProtocol::Smime)
@@ -143,10 +217,7 @@ pub(crate) fn inspect_raw_message_crypto(
         && let Some(options) = verification
         && !options.materials.is_empty()
     {
-        let mut verified = smime::verify_raw(raw, options);
-        apply_trust_status(&mut verified, verification);
-        apply_policy_status(&mut verified, verification);
-        return verified;
+        return smime::verify_raw(raw, options).classify(verification);
     }
     apply_verification_status(&mut status, verification);
     apply_trust_status(&mut status, verification);
@@ -157,6 +228,19 @@ pub(crate) fn inspect_raw_message_crypto(
 pub(crate) fn decrypt_raw_message_crypto(
     raw: &[u8],
     options: Option<&CryptoDecryptionOptions>,
+    verification: Option<&CryptoVerificationOptions>,
+) -> Result<Option<DecryptedMessage>, MailJniError> {
+    let mut message = decrypt_message(raw, options, verification)?;
+    if let Some(message) = &mut message {
+        message.raw = without_sender_headers(&message.raw);
+    }
+    Ok(message)
+}
+
+fn decrypt_message(
+    raw: &[u8],
+    options: Option<&CryptoDecryptionOptions>,
+    verification: Option<&CryptoVerificationOptions>,
 ) -> Result<Option<DecryptedMessage>, MailJniError> {
     let Some(options) = options else {
         return Ok(None);
@@ -167,7 +251,7 @@ pub(crate) fn decrypt_raw_message_crypto(
     let status = detect_raw_message_crypto(raw);
     if status.encrypted {
         return match status.protocol {
-            Some(CryptoProtocol::Openpgp) => decrypt_openpgp(raw, options).map(Some),
+            Some(CryptoProtocol::Openpgp) => decrypt_openpgp(raw, options, verification).map(Some),
             Some(CryptoProtocol::Smime) => decrypt_smime(raw, options).map(Some),
             None => Ok(None),
         };
@@ -175,7 +259,7 @@ pub(crate) fn decrypt_raw_message_crypto(
 
     #[cfg(feature = "crypto-openpgp")]
     if openpgp::contains_encrypted_message(raw) {
-        return decrypt_openpgp(raw, options).map(Some);
+        return decrypt_openpgp(raw, options, verification).map(Some);
     }
 
     #[cfg(feature = "crypto-smime")]
@@ -190,14 +274,21 @@ pub(crate) fn decrypt_raw_message_crypto(
 fn decrypt_openpgp(
     raw: &[u8],
     options: &CryptoDecryptionOptions,
+    verification: Option<&CryptoVerificationOptions>,
 ) -> Result<DecryptedMessage, MailJniError> {
-    openpgp::decrypt_raw(raw, options)
+    let mut message = openpgp::decrypt_raw(raw, options, verification)?;
+    if message.status.signed {
+        // A signature inside the encrypted message covers all of its content.
+        message.status = VerifiedSignature::whole_message(message.status).classify(verification);
+    }
+    Ok(message)
 }
 
 #[cfg(not(feature = "crypto-openpgp"))]
 fn decrypt_openpgp(
     _raw: &[u8],
     _options: &CryptoDecryptionOptions,
+    _verification: Option<&CryptoVerificationOptions>,
 ) -> Result<DecryptedMessage, MailJniError> {
     Err(MailJniError::Crypto(
         "OpenPGP support requires the crypto-openpgp feature".to_string(),
@@ -220,6 +311,68 @@ fn decrypt_smime(
     Err(MailJniError::Crypto(
         "S/MIME support requires the crypto-smime feature".to_string(),
     ))
+}
+
+/// Returns the content of a message that is one opaque S/MIME signed-data
+/// object, with sender headers removed so that it cannot replace the envelope's.
+#[cfg(feature = "crypto-smime")]
+pub(crate) fn opaque_signed_content(raw: &[u8]) -> Option<Vec<u8>> {
+    smime::opaque_signed_content(raw).map(|content| without_sender_headers(&content))
+}
+
+#[cfg(not(feature = "crypto-smime"))]
+pub(crate) fn opaque_signed_content(_raw: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// Chooses between the status of a decrypted MIME entity and the signature that
+/// was found inside the encrypted OpenPGP message itself (RFC 3156 section 6.2).
+pub(crate) fn effective_decrypted_status(
+    entity: MessageCryptoStatus,
+    encrypted_message: &MessageCryptoStatus,
+) -> MessageCryptoStatus {
+    let has_inner_signature =
+        encrypted_message.protocol == Some(CryptoProtocol::Openpgp) && encrypted_message.signed;
+    let is_stronger = !entity.signed
+        || (encrypted_message.signature_status == CryptoSignatureStatus::Valid
+            && entity.trust_status != CryptoTrustStatus::Trusted);
+    if has_inner_signature && is_stronger {
+        // The caller appends the errors of the encrypted message.
+        MessageCryptoStatus {
+            errors: Vec::new(),
+            ..encrypted_message.clone()
+        }
+    } else {
+        entity
+    }
+}
+
+/// Drops `From`, `Sender` and `Reply-To` from an entity that is about to be
+/// merged below the envelope headers. Trust was evaluated for the envelope
+/// sender, so the displayed sender must stay the same.
+fn without_sender_headers(entity: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(entity.len());
+    let mut lines = entity.split_inclusive(|byte| *byte == b'\n');
+    let mut dropping = false;
+    for line in lines.by_ref() {
+        let folded = line.starts_with(b" ") || line.starts_with(b"\t");
+        if !folded {
+            let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+            dropping = ["from", "sender", "reply-to"]
+                .iter()
+                .any(|sender| name.trim_ascii().eq_ignore_ascii_case(sender.as_bytes()));
+        }
+        if !dropping {
+            output.extend_from_slice(line);
+        }
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+    }
+    for line in lines {
+        output.extend_from_slice(line);
+    }
+    output
 }
 
 fn apply_verification_status(

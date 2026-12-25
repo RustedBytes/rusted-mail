@@ -1,4 +1,6 @@
-// IMAP session: mutation.\n\n#[tokio::test]
+// IMAP session: mutation.
+
+#[tokio::test]
 async fn test_session_store_and_uid_store() {
     for (kind, expected_prefix) in [("STORE", "STORE"), ("UID STORE", "UID STORE")] {
         let (client_io, mut server_io) = duplex(1024);

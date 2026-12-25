@@ -43,6 +43,10 @@ internal object MailJsonJmapCodec {
         .putOpt("minSize", request.minSize)
         .putOpt("maxSize", request.maxSize)
         .put("sort", JSONArray(request.sort.map { it.name }))
+        .put("descending", request.descending)
+        .putOpt("position", request.position)
+        .putOpt("limit", request.limit)
+        .put("calculateTotal", request.calculateTotal)
         .toString()
 
     fun jmapEmailImportRequest(request: JmapEmailImportRequest): String = JSONObject()

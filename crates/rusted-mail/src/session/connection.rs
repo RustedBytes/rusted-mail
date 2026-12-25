@@ -33,6 +33,7 @@ async fn connect_password_imap(
     secret: String,
 ) -> Result<AuthSession, MailJniError> {
     let unauth = connect_unauthenticated(account, timeout).await?;
+    let login_disabled = unauth.capabilities.login_disabled;
     match unauth
         .authenticate_plain(&account.username, &Password::new(secret.clone()))
         .await
@@ -42,6 +43,9 @@ async fn connect_password_imap(
             info!("IMAP authenticated with PLAIN");
             Ok(auth)
         }
+        // RFC 3501 §6.2.3 forbids the LOGIN fallback in this case.
+        Err(ClientError::CommandFailed(error)) if login_disabled => Err(MailJniError::Auth(error)),
+        Err(error) if login_disabled => Err(map_imap_error(error)),
         Err(_) => connect_login_imap(account, timeout, secret).await,
     }
 }

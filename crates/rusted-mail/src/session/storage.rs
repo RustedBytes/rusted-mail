@@ -1,18 +1,25 @@
 //! Storage, account, trust, synchronization, and offline-operation façade.
 
+use std::collections::{HashMap, HashSet};
+
+use crate::local_store::{
+    ModSeqAdvance, advance_base_mod_seq, advance_pending_mod_seqs, mark_operation_retryable,
+};
+
 use super::{
-    CryptoTrustPolicy, CryptoTrustRecord, LocalMailboxState, LocalMessageRecord, MailJniError,
-    OfflineOperation, OfflineOperationKind, OfflineOperationStatus, OfflineReplayResult,
-    StoreSyncStats, StoredAccountRecord, Value, delete_account_record, delete_crypto_trust_record,
-    delete_local_message, delete_messages, enqueue_offline_operation, execute_turso_cloud_request,
-    flag_messages, get_account_credential, get_account_record, get_crypto_trust_policy,
-    get_local_mailbox_state, get_local_message, import_crypto_trust_anchors, json,
-    list_account_records, list_crypto_trust_records, list_offline_operations, mailbox_stats,
-    mark_operation_applied, mark_operation_conflicted, mark_operation_failed, mark_read,
-    move_messages, pending_operation_count, pending_operations, runtime_config, save_draft,
-    save_local_mailbox_state_json, search_local_messages, send_mail, store_sync_checkpoint,
-    store_sync_pull, store_sync_push, update_account_credential, upsert_account_record,
-    upsert_crypto_trust_policy, upsert_crypto_trust_record, upsert_local_messages,
+    Arc, CryptoTrustPolicy, CryptoTrustRecord, LocalMailboxState, LocalMessageRecord, MailJniError,
+    MailboxStats, Mutex, OfflineOperation, OfflineOperationKind, OfflineOperationStatus,
+    OfflineReplayResult, SESSIONS, StoreSyncStats, StoredAccountRecord, Value,
+    delete_account_record, delete_crypto_trust_record, delete_local_message, delete_messages,
+    enqueue_offline_operation, execute_turso_cloud_request, flag_messages, get_account_credential,
+    get_account_record, get_crypto_trust_policy, get_local_mailbox_state, get_local_message,
+    import_crypto_trust_anchors, json, list_account_records, list_crypto_trust_records,
+    list_offline_operations, mailbox_stats, mark_operation_applied, mark_operation_conflicted,
+    mark_operation_failed, mark_read, move_messages, pending_operation_count, pending_operations,
+    runtime_config, save_draft, save_local_mailbox_state_json, search_local_messages, send_mail,
+    store_sync_checkpoint, store_sync_pull, store_sync_push, update_account_credential,
+    upsert_account_record, upsert_crypto_trust_policy, upsert_crypto_trust_record,
+    upsert_local_messages, warn,
 };
 
 pub async fn local_upsert_messages(request_json: String) -> Result<Value, MailJniError> {
@@ -162,25 +169,46 @@ pub async fn offline_replay_queue(
             "maxOperations must be greater than zero".to_string(),
         ));
     }
-    let operations = pending_operations(&account_id, max_operations).await?;
-    let attempted = operations.len();
+    // Overlapping replays would both read, and both perform, the same pending
+    // operations, so only one replay per account runs at a time.
+    let replay_lock = account_replay_lock(&account_id);
+    let _replay_guard = replay_lock.lock().await;
+    let mut queue = pending_operations(&account_id, usize::MAX).await?;
+    let batch = queue.len().min(max_operations);
+    let mut attempted = 0usize;
     let mut applied = 0usize;
     let mut conflicted = 0usize;
     let mut failed = 0usize;
 
-    for operation in operations {
-        match replay_operation(session_id, &operation).await {
-            Ok(()) => {
+    for index in 0..batch {
+        let (current, later) = queue.split_at_mut(index + 1);
+        let operation = &current[index];
+        attempted += 1;
+        match replay_operation(session_id, operation, later).await {
+            Ok(advances) => {
                 mark_operation_applied(operation.id).await?;
                 applied += 1;
+                if !advances.is_empty() {
+                    advance_pending_mod_seqs(&account_id, &advances).await?;
+                    for operation in later {
+                        advance_base_mod_seq(operation, &advances);
+                    }
+                }
             }
-            Err(error) if is_conflict_error(&error) => {
+            Err(ReplayFailure::Conflict(error)) => {
                 mark_operation_conflicted(operation.id, error.to_string()).await?;
                 conflicted += 1;
             }
-            Err(error) => {
+            Err(ReplayFailure::Retryable(error)) => {
+                mark_operation_retryable(operation.id, error.to_string()).await?;
+                break;
+            }
+            Err(ReplayFailure::Terminal { error, stop }) => {
                 mark_operation_failed(operation.id, error.to_string()).await?;
                 failed += 1;
+                if stop {
+                    break;
+                }
             }
         }
     }
@@ -196,17 +224,150 @@ pub async fn offline_replay_queue(
     })
 }
 
+fn account_replay_lock(account_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    Arc::clone(
+        LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(account_id.to_string())
+            .or_default(),
+    )
+}
+
+enum ReplayFailure {
+    /// The mailbox changed since the operation was queued.
+    Conflict(MailJniError),
+    /// The session or network is unusable; the operation stays queued.
+    Retryable(MailJniError),
+    /// The operation must not be repeated. `stop` ends the replay as well.
+    Terminal { error: MailJniError, stop: bool },
+}
+
+impl ReplayFailure {
+    /// Classifies a failure from before the operation had any effect.
+    fn before_execution(error: MailJniError) -> Self {
+        if is_conflict_error(&error) {
+            Self::Conflict(error)
+        } else if is_connection_error(&error) {
+            Self::Retryable(error)
+        } else {
+            Self::Terminal { error, stop: false }
+        }
+    }
+
+    fn from_execution(kind: OfflineOperationKind, session_open: bool, error: MailJniError) -> Self {
+        let stop = is_connection_error(&error);
+        let retryable = match kind {
+            // The server may have accepted the message before the connection
+            // failed. Only a missing session proves that nothing was sent.
+            OfflineOperationKind::Send => matches!(error, MailJniError::NotFound),
+            // With an open session, NotFound means there is no Drafts mailbox.
+            OfflineOperationKind::SaveDraft if matches!(error, MailJniError::NotFound) => {
+                if session_open {
+                    return Self::Terminal { error, stop: false };
+                }
+                true
+            }
+            _ => stop,
+        };
+        if retryable {
+            Self::Retryable(error)
+        } else {
+            Self::Terminal { error, stop }
+        }
+    }
+}
+
+fn is_connection_error(error: &MailJniError) -> bool {
+    matches!(
+        error,
+        MailJniError::Network(_) | MailJniError::NotFound | MailJniError::Cancelled
+    )
+}
+
+fn session_is_open(session_id: i64) -> bool {
+    SESSIONS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&session_id)
+}
+
+/// Replays one operation and reports how it advanced the mod-sequence of
+/// mailboxes that `later` operations are based on.
 async fn replay_operation(
     session_id: i64,
     operation: &OfflineOperation,
-) -> Result<(), MailJniError> {
-    ensure_offline_operation_not_conflicted(session_id, operation).await?;
+    later: &[OfflineOperation],
+) -> Result<Vec<ModSeqAdvance>, ReplayFailure> {
+    let source_stats = ensure_offline_operation_not_conflicted(session_id, operation)
+        .await
+        .map_err(ReplayFailure::before_execution)?;
+
+    let mut before = Vec::new();
+    for mailbox in mutated_mailboxes(operation) {
+        if !later
+            .iter()
+            .any(|next| next.base_mod_seq.is_some() && next.mailbox == mailbox)
+        {
+            continue;
+        }
+        let mod_seq = match &source_stats {
+            Some(stats) if mailbox == operation.mailbox => stats.highest_mod_seq,
+            _ => {
+                mailbox_stats(session_id, mailbox.to_string())
+                    .await
+                    .map_err(ReplayFailure::before_execution)?
+                    .highest_mod_seq
+            }
+        };
+        if let Some(mod_seq) = mod_seq {
+            before.push((mailbox, mod_seq));
+        }
+    }
+
     OfflineReplay {
         session_id,
         operation,
     }
     .replay()
     .await
+    .map_err(|error| {
+        ReplayFailure::from_execution(operation.kind, session_is_open(session_id), error)
+    })?;
+
+    let mut advances = Vec::new();
+    for (mailbox, before) in before {
+        // The operation is already applied, so a failed refresh must not fail it.
+        match mailbox_stats(session_id, mailbox.to_string()).await {
+            Ok(stats) => {
+                if let Some(after) = stats.highest_mod_seq.filter(|after| *after != before) {
+                    advances.push(ModSeqAdvance {
+                        mailbox: mailbox.to_string(),
+                        before,
+                        after,
+                    });
+                }
+            }
+            Err(error) => {
+                warn!(session_id, error = %error, "failed to refresh mod-sequence after replay");
+            }
+        }
+    }
+    Ok(advances)
+}
+
+fn mutated_mailboxes(operation: &OfflineOperation) -> HashSet<&str> {
+    match operation.kind {
+        OfflineOperationKind::MarkRead
+        | OfflineOperationKind::Flag
+        | OfflineOperationKind::Delete => HashSet::from([operation.mailbox.as_str()]),
+        OfflineOperationKind::Move => std::iter::once(operation.mailbox.as_str())
+            .chain(operation.target_mailbox.as_deref())
+            .collect(),
+        OfflineOperationKind::SaveDraft | OfflineOperationKind::Send => HashSet::new(),
+    }
 }
 
 struct OfflineReplay<'a> {
@@ -296,9 +457,9 @@ impl OfflineReplay<'_> {
 async fn ensure_offline_operation_not_conflicted(
     session_id: i64,
     operation: &OfflineOperation,
-) -> Result<(), MailJniError> {
+) -> Result<Option<MailboxStats>, MailJniError> {
     if operation.base_uid_validity.is_none() && operation.base_mod_seq.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let stats = mailbox_stats(session_id, operation.mailbox.clone()).await?;
     if operation.base_uid_validity.is_some()
@@ -315,7 +476,7 @@ async fn ensure_offline_operation_not_conflicted(
             "mailbox mod-sequence changed before replay",
         ));
     }
-    Ok(())
+    Ok(Some(stats))
 }
 
 fn offline_conflict(message: &str) -> MailJniError {
@@ -325,3 +486,6 @@ fn offline_conflict(message: &str) -> MailJniError {
 fn is_conflict_error(error: &MailJniError) -> bool {
     matches!(error, MailJniError::InvalidRequest(message) if message.starts_with("offline conflict:"))
 }
+
+#[cfg(test)]
+mod tests;

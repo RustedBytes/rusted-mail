@@ -1,4 +1,6 @@
-// IMAP session: discovery.\n\n#[tokio::test]
+// IMAP session: discovery.
+
+#[tokio::test]
 async fn test_session_list() {
     let (client_io, mut server_io) = duplex(1024);
     let mut session = auth_session(client_io);

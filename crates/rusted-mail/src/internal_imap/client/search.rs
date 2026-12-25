@@ -1,5 +1,7 @@
 //! Builders for IMAP `SEARCH` / `UID SEARCH` criteria.
 
+use crate::internal_imap::client::credentials::imap_quoted;
+
 /// A single search criterion in an IMAP `SEARCH` command.
 #[derive(Debug, Clone)]
 pub enum SearchKey {
@@ -68,47 +70,84 @@ pub enum SearchKey {
 impl SearchKey {
     /// Render this criterion as an IMAP search-key string suitable for a
     /// `SEARCH` command.
+    #[cfg(test)]
     pub fn to_imap_string(&self) -> String {
+        let mut segments = vec![String::new()];
+        self.render(&mut segments);
+        segments.join("\r\n")
+    }
+
+    /// Append this criterion to the last of the command `segments`. Each
+    /// string that needs a literal starts a new segment.
+    fn render(&self, segments: &mut Vec<String>) {
         match self {
-            SearchKey::From(s) => format!("FROM \"{s}\""),
-            SearchKey::To(s) => format!("TO \"{s}\""),
-            SearchKey::Subject(s) => format!("SUBJECT \"{s}\""),
-            SearchKey::Body(s) => format!("BODY \"{s}\""),
-            SearchKey::Text(s) => format!("TEXT \"{s}\""),
-            SearchKey::Since(s) => format!("SINCE {s}"),
-            SearchKey::Before(s) => format!("BEFORE {s}"),
-            SearchKey::On(s) => format!("ON {s}"),
-            SearchKey::SentSince(s) => format!("SENTSINCE {s}"),
-            SearchKey::SentBefore(s) => format!("SENTBEFORE {s}"),
-            SearchKey::SentOn(s) => format!("SENTON {s}"),
-            SearchKey::Larger(size) => format!("LARGER {size}"),
-            SearchKey::Smaller(size) => format!("SMALLER {size}"),
-            SearchKey::Keyword(flag) => format!("KEYWORD {flag}"),
-            SearchKey::Unkeyword(flag) => format!("UNKEYWORD {flag}"),
-            SearchKey::All => "ALL".to_string(),
-            SearchKey::Answered => "ANSWERED".to_string(),
-            SearchKey::Deleted => "DELETED".to_string(),
-            SearchKey::Draft => "DRAFT".to_string(),
-            SearchKey::Flagged => "FLAGGED".to_string(),
-            SearchKey::Recent => "RECENT".to_string(),
-            SearchKey::Seen => "SEEN".to_string(),
-            SearchKey::Unanswered => "UNANSWERED".to_string(),
-            SearchKey::Undeleted => "UNDELETED".to_string(),
-            SearchKey::Undraft => "UNDRAFT".to_string(),
-            SearchKey::Unflagged => "UNFLAGGED".to_string(),
-            SearchKey::Unseen => "UNSEEN".to_string(),
-            SearchKey::And(keys) => keys
-                .iter()
-                .map(SearchKey::to_imap_string)
-                .collect::<Vec<_>>()
-                .join(" "),
-            SearchKey::Or(left, right) => format!(
-                "OR ({}) ({})",
-                left.to_imap_string(),
-                right.to_imap_string()
-            ),
-            SearchKey::Not(key) => format!("NOT ({})", key.to_imap_string()),
+            SearchKey::From(s) => push_string(segments, "FROM ", s),
+            SearchKey::To(s) => push_string(segments, "TO ", s),
+            SearchKey::Subject(s) => push_string(segments, "SUBJECT ", s),
+            SearchKey::Body(s) => push_string(segments, "BODY ", s),
+            SearchKey::Text(s) => push_string(segments, "TEXT ", s),
+            SearchKey::Since(value) => push_text(segments, &format!("SINCE {value}")),
+            SearchKey::Before(value) => push_text(segments, &format!("BEFORE {value}")),
+            SearchKey::On(value) => push_text(segments, &format!("ON {value}")),
+            SearchKey::SentSince(value) => push_text(segments, &format!("SENTSINCE {value}")),
+            SearchKey::SentBefore(value) => push_text(segments, &format!("SENTBEFORE {value}")),
+            SearchKey::SentOn(value) => push_text(segments, &format!("SENTON {value}")),
+            SearchKey::Larger(value) => push_text(segments, &format!("LARGER {value}")),
+            SearchKey::Smaller(value) => push_text(segments, &format!("SMALLER {value}")),
+            SearchKey::Keyword(value) => push_text(segments, &format!("KEYWORD {value}")),
+            SearchKey::Unkeyword(value) => push_text(segments, &format!("UNKEYWORD {value}")),
+            SearchKey::All => push_text(segments, "ALL"),
+            SearchKey::Answered => push_text(segments, "ANSWERED"),
+            SearchKey::Deleted => push_text(segments, "DELETED"),
+            SearchKey::Draft => push_text(segments, "DRAFT"),
+            SearchKey::Flagged => push_text(segments, "FLAGGED"),
+            SearchKey::Recent => push_text(segments, "RECENT"),
+            SearchKey::Seen => push_text(segments, "SEEN"),
+            SearchKey::Unanswered => push_text(segments, "UNANSWERED"),
+            SearchKey::Undeleted => push_text(segments, "UNDELETED"),
+            SearchKey::Undraft => push_text(segments, "UNDRAFT"),
+            SearchKey::Unflagged => push_text(segments, "UNFLAGGED"),
+            SearchKey::Unseen => push_text(segments, "UNSEEN"),
+            SearchKey::And(keys) => {
+                for (index, key) in keys.iter().enumerate() {
+                    if index > 0 {
+                        push_text(segments, " ");
+                    }
+                    key.render(segments);
+                }
+            }
+            SearchKey::Or(left, right) => {
+                push_text(segments, "OR (");
+                left.render(segments);
+                push_text(segments, ") (");
+                right.render(segments);
+                push_text(segments, ")");
+            }
+            SearchKey::Not(key) => {
+                push_text(segments, "NOT (");
+                key.render(segments);
+                push_text(segments, ")");
+            }
         }
+    }
+}
+
+fn push_text(segments: &mut Vec<String>, text: &str) {
+    match segments.last_mut() {
+        Some(last) => last.push_str(text),
+        None => segments.push(text.to_string()),
+    }
+}
+
+/// Append `name` and a user-supplied string, quoted if possible (RFC 3501
+/// §4.3 allows only 7-bit text without CR/LF) and as a literal otherwise.
+fn push_string(segments: &mut Vec<String>, name: &str, value: &str) {
+    push_text(segments, name);
+    if let Ok(quoted) = imap_quoted(value) {
+        push_text(segments, &quoted);
+    } else {
+        push_text(segments, &format!("{{{}}}", value.len()));
+        segments.push(value.to_string());
     }
 }
 
@@ -141,9 +180,53 @@ impl SearchQuery {
     }
 
     /// Consume the builder and render the IMAP search-key string.
+    #[cfg(test)]
     pub fn build(self) -> String {
         self.key.to_imap_string()
     }
+
+    /// Render `command` followed by this query, split into the segments
+    /// expected by
+    /// [`RawClient::execute_segments_collecting`](crate::internal_imap::client::client::RawClient::execute_segments_collecting).
+    /// A charset is declared only if the query is not plain ASCII.
+    pub(crate) fn into_command(self, command: &str) -> Vec<String> {
+        let segments = self.segments();
+        let charset = if is_ascii(&segments) {
+            ""
+        } else {
+            "CHARSET UTF-8 "
+        };
+        with_prefix(segments, &format!("{command} {charset}"))
+    }
+
+    /// Like [`Self::into_command`] for `SORT` and `THREAD`, whose charset is
+    /// mandatory. Non-ASCII text is always sent, and declared, as UTF-8.
+    pub(crate) fn into_charset_command(self, command: &str, charset: &str) -> Vec<String> {
+        let segments = self.segments();
+        let charset = if is_ascii(&segments) {
+            charset
+        } else {
+            "UTF-8"
+        };
+        with_prefix(segments, &format!("{command} {charset} "))
+    }
+
+    fn segments(&self) -> Vec<String> {
+        let mut segments = vec![String::new()];
+        self.key.render(&mut segments);
+        segments
+    }
+}
+
+fn is_ascii(segments: &[String]) -> bool {
+    segments.iter().all(|segment| segment.is_ascii())
+}
+
+fn with_prefix(mut segments: Vec<String>, prefix: &str) -> Vec<String> {
+    if let Some(first) = segments.first_mut() {
+        first.insert_str(0, prefix);
+    }
+    segments
 }
 
 #[cfg(test)]
@@ -242,5 +325,28 @@ mod tests {
 
         let q = SearchQuery::to("user@example.com");
         assert_eq!(q.build(), "TO \"user@example.com\"");
+    }
+
+    #[test]
+    fn test_search_strings_are_escaped_or_sent_as_literals() {
+        let command = |text: &str| SearchQuery::subject(text).into_command("UID SEARCH");
+        assert_eq!(
+            command(r#"say "hi" \ bye"#),
+            [r#"UID SEARCH SUBJECT "say \"hi\" \\ bye""#]
+        );
+        // CR/LF must not be able to end the command line.
+        assert_eq!(
+            command("a\"\r\nZ1 DELETE \"Archive"),
+            ["UID SEARCH SUBJECT {22}", "a\"\r\nZ1 DELETE \"Archive",]
+        );
+        let query = SearchKey::And(vec![SearchKey::Text("привіт".into()), SearchKey::Unseen]);
+        assert_eq!(
+            SearchQuery::new(query.clone()).into_command("UID SEARCH"),
+            ["UID SEARCH CHARSET UTF-8 TEXT {12}", "привіт UNSEEN"]
+        );
+        assert_eq!(
+            SearchQuery::new(query).into_charset_command("UID SORT (DATE)", "US-ASCII"),
+            ["UID SORT (DATE) UTF-8 TEXT {12}", "привіт UNSEEN"]
+        );
     }
 }

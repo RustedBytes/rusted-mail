@@ -58,6 +58,7 @@ internal object MailJsonImapMessageCodec {
         .put("markSeen", request.markSeen)
         .put("offset", request.offset)
         .put("length", request.length)
+        .putOpt("cryptoDecryption", request.cryptoDecryption?.let { MailJsonSendCryptoCodec.cryptoDecryptionOptions(it) })
         .toString()
 
     fun idleRequest(request: IdleRequest): String = JSONObject()

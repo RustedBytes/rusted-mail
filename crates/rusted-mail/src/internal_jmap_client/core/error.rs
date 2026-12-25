@@ -47,6 +47,8 @@ pub enum ProblemType {
 pub struct MethodError {
     #[serde(rename = "type")]
     pub p_type: MethodErrorType,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -91,6 +93,9 @@ pub enum MethodErrorType {
     UnsupportedFilter,
     #[serde(rename = "tooManyChanges")]
     TooManyChanges,
+    /// An unrecognised type, equivalent to `serverFail` (RFC 8620 section 3.6.2).
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl ProblemDetails {
@@ -145,7 +150,7 @@ impl MethodError {
 
 impl Display for MethodError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.p_type {
+        match &self.p_type {
             MethodErrorType::ServerUnavailable => write!(f, "Server unavailable"),
             MethodErrorType::ServerFail => write!(f, "Server fail"),
             MethodErrorType::ServerPartialFail => write!(f, "Server partial fail"),
@@ -170,7 +175,12 @@ impl Display for MethodError {
             MethodErrorType::UnsupportedSort => write!(f, "Unsupported sort"),
             MethodErrorType::UnsupportedFilter => write!(f, "Unsupported filter"),
             MethodErrorType::TooManyChanges => write!(f, "Too many changes"),
+            MethodErrorType::Other(other) => write!(f, "Server fail ({other})"),
+        }?;
+        if let Some(description) = &self.description {
+            write!(f, ": {description}")?;
         }
+        Ok(())
     }
 }
 

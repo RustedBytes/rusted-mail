@@ -16,7 +16,7 @@ use sq::{
     packet::{PKESK, SKESK},
 };
 
-use crate::crypto::ProtectedMessage;
+use crate::crypto::{ProtectedMessage, VerifiedSignature, mime_tree};
 use crate::error::MailJniError;
 use crate::models::{
     CryptoDecryptionOptions, CryptoKeyFormat, CryptoKeyMaterial, CryptoPolicyStatus,
@@ -57,11 +57,40 @@ pub(crate) fn protect(
     })
 }
 
+const SIGNATURE_PROTOCOLS: &[&str] = &["application/pgp-signature"];
+const ENCRYPTED_PROTOCOL: &str = "application/pgp-encrypted";
+
 pub(crate) fn verify_raw(
     raw: &[u8],
     verification: &CryptoVerificationOptions,
-) -> MessageCryptoStatus {
-    let mut status = MessageCryptoStatus {
+) -> VerifiedSignature {
+    let mut status = signed_status();
+    let Some(entity) = mime_tree::parse(raw)
+        .and_then(|message| mime_tree::detached_signature(raw, &message, SIGNATURE_PROTOCOLS))
+    else {
+        status.errors.push(
+            "OpenPGP signature verification only supports multipart/signed PGP/MIME with exactly two parts"
+                .to_string(),
+        );
+        return VerifiedSignature::whole_message(status);
+    };
+
+    match verification_certs(verification) {
+        Ok(certs) if certs.is_empty() => {
+            status.signature_status = CryptoSignatureStatus::UnknownKey;
+        }
+        Ok(certs) => verify_detached(&entity, certs, &mut status),
+        Err(error) => status.errors.push(error.to_string()),
+    }
+    VerifiedSignature {
+        status,
+        covers_message: entity.covers_message,
+        sender_matches: true,
+    }
+}
+
+fn signed_status() -> MessageCryptoStatus {
+    MessageCryptoStatus {
         protocol: Some(CryptoProtocol::Openpgp),
         signed: true,
         encrypted: false,
@@ -70,72 +99,41 @@ pub(crate) fn verify_raw(
         policy_status: CryptoPolicyStatus::NotConfigured,
         signer_ids: Vec::new(),
         errors: Vec::new(),
-    };
+    }
+}
 
-    let Some((signed_data, signature)) = extract_detached_signature(raw) else {
-        status.errors.push(
-            "OpenPGP signature verification only supports multipart/signed PGP/MIME".to_string(),
-        );
-        return status;
-    };
+fn verification_certs(
+    verification: &CryptoVerificationOptions,
+) -> Result<Vec<sq::Cert>, MailJniError> {
+    verification.materials.iter().map(parse_cert).collect()
+}
 
-    let certs = match verification
-        .materials
-        .iter()
-        .map(parse_cert)
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(certs) if !certs.is_empty() => certs,
-        Ok(_) => {
-            status.signature_status = CryptoSignatureStatus::UnknownKey;
-            return status;
-        }
-        Err(error) => {
-            status.signature_status = CryptoSignatureStatus::Unsupported;
-            status.errors.push(error.to_string());
-            return status;
-        }
-    };
-
+fn verify_detached(
+    entity: &mime_tree::SignedEntity,
+    certs: Vec<sq::Cert>,
+    status: &mut MessageCryptoStatus,
+) {
     let policy = StandardPolicy::new();
-    let helper = PgpVerificationHelper::new(certs);
-    match DetachedVerifierBuilder::from_bytes(signature.as_slice())
-        .and_then(|builder| builder.with_policy(&policy, None, helper))
-    {
-        Ok(mut verifier) => match verifier.verify_bytes(&signed_data) {
-            Ok(()) => {
-                let helper = verifier.into_helper();
-                status.signer_ids = helper.signer_ids;
-                if helper.good > 0 && helper.bad == 0 {
-                    status.signature_status = CryptoSignatureStatus::Valid;
-                } else if helper.unknown > 0 {
-                    status.signature_status = CryptoSignatureStatus::UnknownKey;
-                } else {
-                    status.signature_status = CryptoSignatureStatus::Invalid;
-                }
-            }
-            Err(error) => {
-                let helper = verifier.into_helper();
-                status.signer_ids = helper.signer_ids;
-                status.signature_status = if helper.unknown > 0 {
-                    CryptoSignatureStatus::UnknownKey
-                } else {
-                    CryptoSignatureStatus::Invalid
-                };
+    let verifier = DetachedVerifierBuilder::from_bytes(entity.signature.as_slice())
+        .and_then(|builder| builder.with_policy(&policy, None, PgpVerificationHelper::new(certs)));
+    match verifier {
+        Ok(mut verifier) => {
+            if let Err(error) = verifier.verify_bytes(&entity.signed_content) {
                 status.errors.push(error.to_string());
             }
-        },
+            verifier.into_helper().apply_to(status);
+        }
         Err(error) => {
             status.signature_status = CryptoSignatureStatus::Invalid;
             status.errors.push(error.to_string());
         }
     }
-    status
 }
 
 pub(crate) fn decrypt_raw(
     raw: &[u8],
     options: &CryptoDecryptionOptions,
+    verification: Option<&CryptoVerificationOptions>,
 ) -> Result<crate::crypto::DecryptedMessage, MailJniError> {
     let encrypted = extract_encrypted_message(raw).ok_or_else(|| {
         MailJniError::Crypto(
@@ -147,7 +145,11 @@ pub(crate) fn decrypt_raw(
         .iter()
         .map(|material| parse_cert(material).map(|cert| (cert, material.passphrase.clone())))
         .collect::<Result<Vec<_>, _>>()?;
-    let helper = PgpDecryptionHelper::new(certs);
+    let (signer_certs, signer_cert_error) = match verification.map(verification_certs).transpose() {
+        Ok(certs) => (certs.unwrap_or_default(), None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    let helper = PgpDecryptionHelper::new(certs, signer_certs);
     let policy = StandardPolicy::new();
     let mut decryptor = DecryptorBuilder::from_bytes(encrypted.as_slice())
         .and_then(|builder| builder.with_policy(&policy, None, helper))
@@ -163,18 +165,26 @@ pub(crate) fn decrypt_raw(
             "OpenPGP message could not be decrypted with supplied key material".to_string(),
         ));
     }
+    // RFC 3156 section 6.2: the signature may be inside the encrypted OpenPGP
+    // message instead of being a nested multipart/signed entity.
+    let mut status = if helper.verification.is_signed() {
+        let mut status = signed_status();
+        if let Some(error) = signer_cert_error {
+            status.errors.push(error);
+        } else {
+            helper.verification.apply_to(&mut status);
+        }
+        status
+    } else {
+        MessageCryptoStatus {
+            protocol: Some(CryptoProtocol::Openpgp),
+            ..MessageCryptoStatus::default()
+        }
+    };
+    status.encrypted = true;
     Ok(crate::crypto::DecryptedMessage {
         raw: decrypted,
-        status: MessageCryptoStatus {
-            protocol: Some(CryptoProtocol::Openpgp),
-            signed: false,
-            encrypted: true,
-            signature_status: CryptoSignatureStatus::NotSigned,
-            trust_status: CryptoTrustStatus::NotSigned,
-            policy_status: CryptoPolicyStatus::NotConfigured,
-            signer_ids: Vec::new(),
-            errors: Vec::new(),
-        },
+        status,
     })
 }
 
@@ -206,7 +216,13 @@ pub(crate) fn contains_encrypted_message(raw: &[u8]) -> bool {
 }
 
 pub(crate) fn contains_signed_message(raw: &[u8]) -> bool {
-    extract_detached_signature(raw).is_some()
+    mime_tree::parse(raw).is_some_and(|message| {
+        mime_tree::detached_signature(raw, &message, SIGNATURE_PROTOCOLS).is_some()
+    })
+}
+
+fn extract_encrypted_message(raw: &[u8]) -> Option<Vec<u8>> {
+    mime_tree::encrypted_payload(&mime_tree::parse(raw)?, ENCRYPTED_PROTOCOL)
 }
 
 fn status_for_mode(mode: OutboundCryptoMode) -> MessageCryptoStatus {
@@ -403,6 +419,24 @@ pub(crate) fn parse_cert(material: &CryptoKeyMaterial) -> Result<sq::Cert, MailJ
     sq::Cert::from_bytes(&bytes).map_err(map_crypto_error)
 }
 
+/// Whether a User ID bound to the certificate carries `email`.
+pub(crate) fn cert_has_email(
+    material: &CryptoKeyMaterial,
+    email: &str,
+) -> Result<bool, MailJniError> {
+    let cert = parse_cert(material)?;
+    let policy = StandardPolicy::new();
+    let cert = cert.with_policy(&policy, None).map_err(map_crypto_error)?;
+    Ok(cert.userids().any(|user_id| {
+        user_id
+            .userid()
+            .email()
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case(email))
+    }))
+}
+
 fn material_bytes(material: &CryptoKeyMaterial) -> Result<Vec<u8>, MailJniError> {
     match material.format {
         CryptoKeyFormat::Armored | CryptoKeyFormat::Pem => Ok(material.value.as_bytes().to_vec()),
@@ -522,132 +556,6 @@ fn is_entity_header(name: &str) -> bool {
     )
 }
 
-fn extract_detached_signature(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (headers, body) = split_headers_body(raw);
-    let headers_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
-    if is_openpgp_signed_headers(&headers_text) {
-        let boundary = boundary_from_headers(headers)?;
-        let parts = multipart_parts(body, &boundary);
-        if parts.len() < 2 {
-            return None;
-        }
-        let signed_data = strip_one_trailing_crlf(parts[0]).to_vec();
-        let signature = part_body(parts[1]).to_vec();
-        return Some((signed_data, signature));
-    }
-
-    if headers_text.contains("content-type: multipart/")
-        && let Some(boundary) = boundary_from_headers(headers)
-    {
-        for part in multipart_parts(body, &boundary) {
-            if let Some(signature) = extract_detached_signature(part) {
-                return Some(signature);
-            }
-        }
-    }
-
-    None
-}
-
-fn extract_encrypted_message(raw: &[u8]) -> Option<Vec<u8>> {
-    let (headers, body) = split_headers_body(raw);
-    let headers_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
-    if is_openpgp_encrypted_headers(&headers_text) {
-        let boundary = boundary_from_headers(headers)?;
-        let parts = multipart_parts(body, &boundary);
-        if parts.len() < 2 {
-            return None;
-        }
-        return Some(part_body(parts[1]).to_vec());
-    }
-
-    if headers_text.contains("content-type: multipart/")
-        && let Some(boundary) = boundary_from_headers(headers)
-    {
-        for part in multipart_parts(body, &boundary) {
-            if let Some(encrypted) = extract_encrypted_message(part) {
-                return Some(encrypted);
-            }
-        }
-    }
-
-    None
-}
-
-fn is_openpgp_encrypted_headers(headers: &str) -> bool {
-    headers.contains("content-type: multipart/encrypted")
-        && (headers.contains("protocol=\"application/pgp-encrypted\"")
-            || headers.contains("protocol=application/pgp-encrypted"))
-}
-
-fn is_openpgp_signed_headers(headers: &str) -> bool {
-    headers.contains("content-type: multipart/signed")
-        && (headers.contains("protocol=\"application/pgp-signature\"")
-            || headers.contains("protocol=application/pgp-signature"))
-}
-
-fn boundary_from_headers(headers: &[u8]) -> Option<String> {
-    let value = String::from_utf8_lossy(headers)
-        .replace("\r\n ", " ")
-        .replace("\r\n\t", " ")
-        .replace('\n', " ");
-    let lower = value.to_ascii_lowercase();
-    let start = lower.find("boundary=")? + "boundary=".len();
-    let rest = &value[start..];
-    if let Some(rest) = rest.strip_prefix('"') {
-        Some(rest.split('"').next()?.to_string())
-    } else {
-        Some(
-            rest.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .trim_matches('"')
-                .to_string(),
-        )
-    }
-}
-
-fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-    let marker = format!("--{boundary}").into_bytes();
-    let mut parts = Vec::new();
-    let Some(mut cursor) = find_bytes(body, &marker).map(|index| index + marker.len()) else {
-        return parts;
-    };
-
-    loop {
-        if body.get(cursor..cursor + 2) == Some(b"--") {
-            break;
-        }
-        if body.get(cursor..cursor + 2) == Some(b"\r\n") {
-            cursor += 2;
-        } else if body.get(cursor..cursor + 1) == Some(b"\n") {
-            cursor += 1;
-        }
-        let Some(next) = find_bytes(&body[cursor..], &marker).map(|index| cursor + index) else {
-            break;
-        };
-        parts.push(&body[cursor..next]);
-        cursor = next + marker.len();
-    }
-    parts
-}
-
-fn part_body(part: &[u8]) -> &[u8] {
-    let (_, body) = split_headers_body(part);
-    strip_one_trailing_crlf(body)
-}
-
-fn strip_one_trailing_crlf(bytes: &[u8]) -> &[u8] {
-    if bytes.ends_with(b"\r\n") {
-        &bytes[..bytes.len() - 2]
-    } else if bytes.ends_with(b"\n") {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
-    }
-}
-
 fn boundary(embedded: &[&[u8]]) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -685,7 +593,11 @@ struct PgpVerificationHelper {
     good: usize,
     unknown: usize,
     bad: usize,
-    signer_ids: Vec<String>,
+    /// Keys and certificates whose signatures actually verified.
+    verified_ids: Vec<String>,
+    /// Issuers the signatures claim. These subpackets may be unauthenticated
+    /// (RFC 9580 section 13.13), so they only help locate missing keys.
+    claimed_ids: Vec<String>,
 }
 
 impl PgpVerificationHelper {
@@ -695,32 +607,64 @@ impl PgpVerificationHelper {
             good: 0,
             unknown: 0,
             bad: 0,
-            signer_ids: Vec::new(),
+            verified_ids: Vec::new(),
+            claimed_ids: Vec::new(),
+        }
+    }
+
+    fn is_signed(&self) -> bool {
+        self.good + self.unknown + self.bad > 0
+    }
+
+    fn record(&mut self, structure: MessageStructure) {
+        for layer in structure {
+            let MessageLayer::SignatureGroup { results } = layer else {
+                continue;
+            };
+            for result in results {
+                match result {
+                    Ok(good) => {
+                        self.good += 1;
+                        for id in [
+                            good.ka.key().fingerprint().to_string(),
+                            good.ka.key().keyid().to_string(),
+                            good.ka.cert().fingerprint().to_string(),
+                        ] {
+                            push_unique(&mut self.verified_ids, id);
+                        }
+                    }
+                    Err(
+                        VerificationError::MissingKey { .. } | VerificationError::UnboundKey { .. },
+                    ) => self.unknown += 1,
+                    Err(_) => self.bad += 1,
+                }
+            }
+        }
+    }
+
+    fn apply_to(self, status: &mut MessageCryptoStatus) {
+        if self.good > 0 && self.bad == 0 {
+            status.signature_status = CryptoSignatureStatus::Valid;
+            status.signer_ids = self.verified_ids;
+        } else {
+            status.signature_status = if self.unknown > 0 {
+                CryptoSignatureStatus::UnknownKey
+            } else {
+                CryptoSignatureStatus::Invalid
+            };
+            status.signer_ids = self.claimed_ids;
         }
     }
 }
 
 impl VerificationHelper for PgpVerificationHelper {
     fn get_certs(&mut self, ids: &[sq::KeyHandle]) -> sq::Result<Vec<sq::Cert>> {
-        self.signer_ids = openpgp_signer_ids(ids, &self.certs);
+        self.claimed_ids = openpgp_signer_ids(ids, &self.certs);
         Ok(self.certs.clone())
     }
 
     fn check(&mut self, structure: MessageStructure) -> sq::Result<()> {
-        for layer in structure.iter() {
-            if let MessageLayer::SignatureGroup { results } = layer {
-                for result in results {
-                    match result {
-                        Ok(_) => self.good += 1,
-                        Err(
-                            VerificationError::MissingKey { .. }
-                            | VerificationError::UnboundKey { .. },
-                        ) => self.unknown += 1,
-                        Err(_) => self.bad += 1,
-                    }
-                }
-            }
-        }
+        self.record(structure);
         if self.good > 0 && self.bad == 0 {
             Ok(())
         } else if self.unknown > 0 {
@@ -755,23 +699,28 @@ fn push_unique(values: &mut Vec<String>, value: String) {
 struct PgpDecryptionHelper {
     certs: Vec<(sq::Cert, Option<String>)>,
     decrypted: bool,
+    verification: PgpVerificationHelper,
 }
 
 impl PgpDecryptionHelper {
-    fn new(certs: Vec<(sq::Cert, Option<String>)>) -> Self {
+    fn new(certs: Vec<(sq::Cert, Option<String>)>, signer_certs: Vec<sq::Cert>) -> Self {
         Self {
             certs,
             decrypted: false,
+            verification: PgpVerificationHelper::new(signer_certs),
         }
     }
 }
 
 impl VerificationHelper for PgpDecryptionHelper {
-    fn get_certs(&mut self, _ids: &[sq::KeyHandle]) -> sq::Result<Vec<sq::Cert>> {
-        Ok(Vec::new())
+    fn get_certs(&mut self, ids: &[sq::KeyHandle]) -> sq::Result<Vec<sq::Cert>> {
+        self.verification.get_certs(ids)
     }
 
-    fn check(&mut self, _structure: MessageStructure) -> sq::Result<()> {
+    fn check(&mut self, structure: MessageStructure) -> sq::Result<()> {
+        // A bad signature is reported in the status; it must not prevent the
+        // recipient from reading an otherwise intact message.
+        self.verification.record(structure);
         Ok(())
     }
 }
@@ -787,12 +736,12 @@ impl DecryptionHelper for PgpDecryptionHelper {
         let policy = StandardPolicy::new();
         for pkesk in pkesks {
             for (cert, passphrase) in &self.certs {
+                // Expired and revoked keys must still open archived mail, so
+                // only the encryption capability is checked here.
                 for key_amalgamation in cert
                     .keys()
                     .with_policy(&policy, None)
                     .supported()
-                    .alive()
-                    .revoked(false)
                     .for_transport_encryption()
                     .secret()
                 {

@@ -1,5 +1,7 @@
 //! MIME message summaries, bodies, attachments, and sender identities.
 
+use std::borrow::Cow;
+
 use super::*;
 
 fn message_headers(message: &ParsedMessage<'_>, _raw: &[u8]) -> Vec<MessageHeader> {
@@ -204,7 +206,11 @@ pub(crate) fn body_from_raw_with_options(
         .as_ref()
         .is_some_and(|options| !options.materials.is_empty());
     let decrypt_attempt = if initial_crypto.encrypted || has_decryption_material {
-        match decrypt_raw_message_crypto(raw, options.crypto_decryption.as_ref()) {
+        match decrypt_raw_message_crypto(
+            raw,
+            options.crypto_decryption.as_ref(),
+            options.crypto_verification.as_ref(),
+        ) {
             Ok(Some(message)) => Some(Ok(message)),
             Ok(None) => None,
             Err(error) => Some(Err(error)),
@@ -216,7 +222,9 @@ pub(crate) fn body_from_raw_with_options(
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .map(|message| rewrap_decrypted_entity(raw, &message.raw));
-    let parse_raw = decrypted_raw.as_deref().unwrap_or(raw);
+    let protected_raw = decrypted_raw.as_deref().unwrap_or(raw);
+    let opaque_raw = unwrap_opaque_signature(protected_raw);
+    let parse_raw = opaque_raw.as_deref().unwrap_or(protected_raw);
     let parsed = MessageParser::default().parse(parse_raw);
     let Some(message) = parsed else {
         return empty_message_body(uid, raw_string);
@@ -234,8 +242,10 @@ pub(crate) fn body_from_raw_with_options(
     };
     match decrypt_attempt {
         Some(Ok(decrypted_message)) => {
-            let mut decrypted_crypto =
-                inspect_raw_message_crypto(parse_raw, options.crypto_verification.as_ref());
+            let mut decrypted_crypto = crate::crypto::effective_decrypted_status(
+                inspect_raw_message_crypto(protected_raw, options.crypto_verification.as_ref()),
+                &decrypted_message.status,
+            );
             if decrypted_crypto.protocol.is_none()
                 && !decrypted_crypto.signed
                 && !decrypted_crypto.encrypted
@@ -286,6 +296,11 @@ pub(crate) fn body_from_raw_with_options(
         crypto,
         raw: raw_string,
     }
+}
+
+/// The message carried inside an opaque S/MIME signature, if `raw` is one.
+fn unwrap_opaque_signature(raw: &[u8]) -> Option<Vec<u8>> {
+    crate::crypto::opaque_signed_content(raw).map(|content| rewrap_decrypted_entity(raw, &content))
 }
 
 fn rewrap_decrypted_entity(original_raw: &[u8], decrypted_entity: &[u8]) -> Vec<u8> {
@@ -434,6 +449,20 @@ fn message_html_parts(message: &ParsedMessage<'_>) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Returns the message whose attachment indices [`body_from_raw_with_options`]
+/// reports: decrypted when key material is supplied, and without the wrapper
+/// of an opaque S/MIME signature.
+pub(crate) fn attachment_source_message<'a>(
+    raw: &'a [u8],
+    decryption: Option<&CryptoDecryptionOptions>,
+) -> Result<Cow<'a, [u8]>, MailJniError> {
+    let source = match decrypt_raw_message_crypto(raw, decryption, None)? {
+        Some(message) => Cow::Owned(rewrap_decrypted_entity(raw, &message.raw)),
+        None => Cow::Borrowed(raw),
+    };
+    Ok(unwrap_opaque_signature(&source).map_or(source, Cow::Owned))
 }
 
 pub(crate) fn attachment_from_raw(
@@ -661,11 +690,21 @@ fn decoded_base64_len(value: &str) -> Result<usize, MailJniError> {
 
 fn format_addr(addr: &mail_parser::Addr<'_>) -> String {
     match (&addr.name, &addr.address) {
-        (Some(name), Some(address)) => format!("{name} <{address}>"),
+        (Some(name), Some(address)) => format!("{} <{address}>", quoted_display_name(name)),
         (_, Some(address)) => address.to_string(),
         (Some(name), None) => name.to_string(),
         (None, None) => String::new(),
     }
+}
+
+/// Quotes a display name that is not a plain RFC 5322 phrase, so the result
+/// can be parsed again as a recipient.
+fn quoted_display_name(name: &str) -> Cow<'_, str> {
+    if !name.contains(['(', ')', '<', '>', '[', ']', ':', ';', '@', '\\', ',', '"']) {
+        return Cow::Borrowed(name);
+    }
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    Cow::Owned(format!("\"{escaped}\""))
 }
 
 fn format_addresses(addresses: &mail_parser::Address<'_>) -> Vec<String> {

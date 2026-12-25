@@ -1,12 +1,12 @@
 //! Incremental mailbox synchronization and QRESYNC handling.
 
 use super::{
-    AuthSession, BTreeSet, ClientError, ImapState, LocalMailboxState, MailJniError, MailSession,
-    MailboxStats, SelectedSession, SyncRequest, SyncResult, authenticated_mut, debug,
-    ensure_authenticated, info, map_imap_error, parse_mailbox_status, reconnect_locked,
-    runtime_config, save_local_mailbox_state, select_mailbox_locked, selected_mut,
-    should_retry_read_error, uid_set_difference, validate_mailbox_name, validate_uid_set, warn,
-    with_session,
+    AuthSession, BTreeSet, ClientError, ImapState, LocalMailboxState, MAX_EXPANDED_UID_SET_VALUES,
+    MailJniError, MailSession, MailboxStats, SelectedSession, SyncRequest, SyncResult,
+    authenticated_mut, debug, ensure_authenticated, info, map_imap_error, parse_mailbox_status,
+    reconnect_locked, runtime_config, save_local_mailbox_state, select_mailbox_locked,
+    selected_mut, should_retry_read_error, uid_set_difference, validate_mailbox_name,
+    validate_uid_set, warn, with_session,
 };
 
 pub async fn sync_mailbox(
@@ -81,6 +81,12 @@ pub(super) async fn sync_mailbox_locked(
         .await
         .map_err(map_imap_error)?;
     let stats = parse_mailbox_status(&status_raw, &request.mailbox);
+    if request.known_uid_validity.is_some() && stats.uid_validity.is_none() {
+        // Without it, cached UIDs could silently refer to other messages.
+        return Err(MailJniError::Server(
+            "server did not report UIDVALIDITY".to_string(),
+        ));
+    }
     if requires_uid_validity_resync(request, &stats) {
         return Ok(SyncMailboxAttempt::Complete(sync_result_from_stats(
             stats,
@@ -179,6 +185,17 @@ async fn sync_mailbox_qresync(
         Err(error) => return Err(map_imap_error(error)),
     };
 
+    if qresync.vanished_overflow {
+        warn!(mailbox = %request.mailbox, "too many vanished UIDs; requesting full resync");
+        return Ok(Some(sync_result_from_stats(
+            stats,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )));
+    }
+
     stats.highest_mod_seq = max_optional_u64(stats.highest_mod_seq, qresync.highest_mod_seq);
     let selected = selected_mut(session)?;
     let searched_new_uids = sync_new_uids(selected, request.last_uid).await?;
@@ -199,6 +216,8 @@ pub(super) struct QresyncFrames {
     pub(super) fetched_uids: Vec<u32>,
     pub(super) vanished_uids: Vec<u32>,
     pub(super) highest_mod_seq: Option<u64>,
+    /// The server reported more vanished UIDs than are worth expanding.
+    pub(super) vanished_overflow: bool,
 }
 
 pub(super) fn parse_qresync_frames(frames: &[Vec<u8>]) -> QresyncFrames {
@@ -210,7 +229,7 @@ pub(super) fn parse_qresync_frames(frames: &[Vec<u8>]) -> QresyncFrames {
         if let Some(uid) = parse_qresync_fetch_uid(&line) {
             fetched.insert(uid);
         }
-        vanished.extend(parse_vanished_uids(&line));
+        parsed.vanished_overflow |= !collect_vanished_uids(&line, &mut vanished);
         parsed.highest_mod_seq =
             max_optional_u64(parsed.highest_mod_seq, parse_highest_mod_seq(&line));
     }
@@ -228,19 +247,21 @@ fn parse_qresync_fetch_uid(line: &str) -> Option<u32> {
     number_after_atom(line, "UID")
 }
 
-fn parse_vanished_uids(line: &str) -> Vec<u32> {
+/// Add the UIDs of a `VANISHED` response to `values`. Returns false if there
+/// are too many of them.
+fn collect_vanished_uids(line: &str, values: &mut BTreeSet<u32>) -> bool {
     let trimmed = line.trim();
     let upper = trimmed.to_ascii_uppercase();
     let Some(mut rest) = upper
         .starts_with("* VANISHED")
         .then(|| trimmed["* VANISHED".len()..].trim())
     else {
-        return Vec::new();
+        return true;
     };
     if rest.to_ascii_uppercase().starts_with("(EARLIER)") {
         rest = rest["(EARLIER)".len()..].trim();
     }
-    parse_uid_sequence_set(rest)
+    collect_uid_sequence_set(rest, values)
 }
 
 fn parse_highest_mod_seq(line: &str) -> Option<u64> {
@@ -260,27 +281,24 @@ fn number_after_atom<T: std::str::FromStr>(line: &str, atom: &str) -> Option<T> 
     })
 }
 
-fn parse_uid_sequence_set(uid_set: &str) -> Vec<u32> {
-    let mut values = BTreeSet::new();
+fn collect_uid_sequence_set(uid_set: &str, values: &mut BTreeSet<u32>) -> bool {
     for part in uid_set
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty() && !part.contains('*'))
     {
-        if let Some((start, end)) = part.split_once(':') {
-            let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) else {
-                continue;
-            };
-            if start <= end {
-                values.extend(start..=end);
-            } else {
-                values.extend(end..=start);
-            }
-        } else if let Ok(uid) = part.parse::<u32>() {
+        let (start, end) = part.split_once(':').unwrap_or((part, part));
+        let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) else {
+            continue;
+        };
+        for uid in start.min(end)..=start.max(end) {
             values.insert(uid);
+            if values.len() > MAX_EXPANDED_UID_SET_VALUES {
+                return false;
+            }
         }
     }
-    values.into_iter().collect()
+    true
 }
 
 fn qresync_known_uid_set(known_uid_set: &str) -> String {
@@ -334,11 +352,17 @@ async fn sync_new_uids(
     let Some(last_uid) = last_uid else {
         return Ok(Vec::new());
     };
-    let start = last_uid.saturating_add(1);
-    selected
+    let Some(start) = last_uid.checked_add(1) else {
+        return Ok(Vec::new());
+    };
+    let mut uids = selected
         .uid_search_raw(&format!("UID {start}:*"))
         .await
-        .map_err(map_imap_error)
+        .map_err(map_imap_error)?;
+    // `n:*` always matches the last message, even if its UID is below n
+    // (RFC 3501 §6.4.8).
+    uids.retain(|uid| *uid > last_uid);
+    Ok(uids)
 }
 
 async fn sync_changed_uids(

@@ -103,11 +103,11 @@ mod turso_cloud;
 pub use api::{
     AccountConfig, AccountConfigBuilder, Attachment, BodyOptions, Credentials, FetchOptions,
     ImapSession, JmapAccountConfig, JmapAccountConfigBuilder, JmapEmail, JmapEmailQuery,
-    JmapMailbox, JmapSession, MailEngine, MailEngineBuilder, MailboxInfo, MailboxStats, Message,
-    MessageBody, MessageBuilder, MessageSet, MessageSummary, Pop3AccountConfig,
-    Pop3AccountConfigBuilder, Pop3Capabilities, Pop3MailboxStatus, Pop3Message, Pop3MessageInfo,
-    Pop3ServerConfig, Pop3Session, Pop3TlsMode, ProviderDiscovery, ProviderDiscoverySource,
-    SearchOptions, SendResult, ServerConfig, SpecialFolders, TlsMode,
+    JmapEmailSort, JmapMailbox, JmapSession, MailEngine, MailEngineBuilder, MailboxInfo,
+    MailboxStats, Message, MessageBody, MessageBuilder, MessageSet, MessageSummary,
+    Pop3AccountConfig, Pop3AccountConfigBuilder, Pop3Capabilities, Pop3MailboxStatus, Pop3Message,
+    Pop3MessageInfo, Pop3ServerConfig, Pop3Session, Pop3TlsMode, ProviderDiscovery,
+    ProviderDiscoverySource, SearchOptions, SendResult, ServerConfig, SpecialFolders, TlsMode,
 };
 #[doc(hidden)]
 pub use error::MailJniError;

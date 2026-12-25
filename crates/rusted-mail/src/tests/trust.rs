@@ -565,3 +565,228 @@ fn turso_cloud_credential_sync_requires_remote_encryption_config() {
         remove_turso_files(&path);
     });
 }
+
+#[test]
+fn account_delete_removes_mail_cached_under_an_unshared_email() {
+    let _guard = crate::test_support::global_state_test_guard();
+    RUNTIME.block_on(async {
+        let path = local_store_test_path("turso-email-cache");
+        remove_turso_files(&path);
+        set_runtime_config(
+            serde_json::json!({
+                "localStoreBackend": "tursoEncrypted",
+                "tursoStore": {
+                    "path": path,
+                    "hexKey": "0123456789abcdef".repeat(4),
+                    "cipher": "aegis256"
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        for id in ["work", "personal"] {
+            account_upsert(
+                serde_json::json!({
+                    "profile": {"id": id, "email": "Me@example.com", "protocol": {}},
+                    "credential": {"type": "password", "secret": "app-password"}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        }
+        // Fetched mail is cached under the session email, not the account ID.
+        local_upsert_messages(
+            serde_json::json!({
+                "accountId": "me@example.com",
+                "messages": [{"accountId": "me@example.com", "mailbox": "INBOX", "uid": 1}]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let cached = || local_get_message("me@example.com".to_string(), "INBOX".to_string(), 1);
+
+        account_delete("work".to_string()).await.unwrap();
+        assert!(cached().await.is_ok(), "the other account shares this mail");
+        account_delete("personal".to_string()).await.unwrap();
+        assert!(matches!(cached().await, Err(MailJniError::NotFound)));
+
+        set_runtime_config("{}".to_string()).await.unwrap();
+        remove_turso_files(&path);
+    });
+}
+
+#[test]
+fn uid_validity_change_invalidates_cached_messages() {
+    let _guard = crate::test_support::global_state_test_guard();
+    RUNTIME.block_on(async {
+        let path = local_store_test_path("uid-validity");
+        let _ = fs::remove_file(&path);
+        set_runtime_config(serde_json::json!({ "localStorePath": path }).to_string())
+            .await
+            .unwrap();
+        let account = "me@example.com";
+        let save_state = |uid_validity: u64| {
+            local_save_mailbox_state(
+                serde_json::json!({
+                    "accountId": account, "mailbox": "INBOX",
+                    "uidValidity": uid_validity, "knownUidSet": ""
+                })
+                .to_string(),
+            )
+        };
+        let message = |mailbox: &str, uid: u32, uid_validity: Option<u64>| {
+            serde_json::json!({
+                "accountId": account, "mailbox": mailbox, "uid": uid,
+                "uidValidity": uid_validity, "text": "old body"
+            })
+        };
+        let summary: crate::models::MessageSummary =
+            summary_from_fetch(1, Some(1), Vec::new(), None, None, None);
+        let get = |mailbox: &str, uid: u32| {
+            local_get_message(account.to_string(), mailbox.to_string(), uid)
+        };
+
+        save_state(99).await.unwrap();
+        local_upsert_messages(
+            serde_json::json!({
+                "accountId": account,
+                "messages": [
+                    message("INBOX", 1, None),
+                    message("INBOX", 2, Some(100)),
+                    message("Archive", 1, None)
+                ]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        // Same validity: a summary keeps the cached body and records the validity.
+        crate::local_store::cache_summaries(account, "INBOX", std::slice::from_ref(&summary)).await;
+        let cached = get("INBOX", 1).await.unwrap();
+        assert_eq!(cached.text.as_deref(), Some("old body"));
+        assert_eq!(cached.uid_validity, Some(99));
+        save_state(99).await.unwrap();
+        assert!(get("INBOX", 1).await.is_ok());
+
+        // A record known to belong to another validity is replaced, not merged.
+        crate::local_store::cache_summaries(
+            account,
+            "INBOX",
+            &[crate::models::MessageSummary {
+                uid: Some(2),
+                ..summary
+            }],
+        )
+        .await;
+        assert_eq!(get("INBOX", 2).await.unwrap().text, None);
+
+        // New validity: only this mailbox is purged.
+        save_state(100).await.unwrap();
+        assert!(matches!(
+            get("INBOX", 1).await,
+            Err(MailJniError::NotFound)
+        ));
+        assert!(get("Archive", 1).await.is_ok());
+
+        set_runtime_config("{}".to_string()).await.unwrap();
+        let _ = fs::remove_file(path);
+    });
+}
+
+#[test]
+fn offline_ids_stay_above_operations_added_by_store_sync() {
+    let _guard = crate::test_support::global_state_test_guard();
+    RUNTIME.block_on(async {
+        let path = local_store_test_path("offline-ids");
+        let _ = fs::remove_file(&path);
+        set_runtime_config(serde_json::json!({ "localStorePath": path }).to_string())
+            .await
+            .unwrap();
+        let enqueue = || {
+            offline_enqueue_operation(
+                r#"{"accountId":"a","kind":"DELETE","uidSet":"1"}"#.to_string(),
+            )
+        };
+        assert_eq!(enqueue().await.unwrap().id, 1);
+
+        // Another device's operation arrives behind the process-local counter.
+        let mut store: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut remote = store["operations"][0].clone();
+        remote["id"] = 2.into();
+        store["operations"].as_array_mut().unwrap().push(remote);
+        fs::write(&path, store.to_string()).unwrap();
+
+        assert_eq!(enqueue().await.unwrap().id, 3);
+        assert_eq!(enqueue().await.unwrap().id, 4);
+
+        set_runtime_config("{}".to_string()).await.unwrap();
+        let _ = fs::remove_file(path);
+    });
+}
+
+#[test]
+fn rediscovered_autocrypt_key_keeps_the_user_decision() {
+    let _guard = crate::test_support::global_state_test_guard();
+    RUNTIME.block_on(async {
+        let path = local_store_test_path("crypto-trust-rediscovery");
+        let _ = fs::remove_file(&path);
+        set_runtime_config(format!(
+            r#"{{"localStorePath":{}}}"#,
+            serde_json::to_string(&path.to_string_lossy()).unwrap()
+        ))
+        .await
+        .unwrap();
+
+        let keydata = autocrypt_test_keydata();
+        let raw = format!(
+            "From: alice@example.com\r\nAutocrypt: addr=alice@example.com; keydata={keydata}\r\n\r\nhi\r\n"
+        );
+        let discover = || async {
+            crate::local_store::bootstrap_crypto_trust_candidates(
+                "me@example.com",
+                raw.as_bytes(),
+                &["alice@example.com".to_string()],
+                &["example.com".to_string()],
+                &MessageCryptoStatus::default(),
+            )
+            .await
+            .unwrap();
+            let records = crypto_trust_list(r#"{"accountId":"me@example.com"}"#.to_string())
+                .await
+                .unwrap();
+            assert_eq!(records.len(), 1, "{records:?}");
+            records.into_iter().next().unwrap()
+        };
+
+        let mut record = discover().await;
+        assert_eq!(record.decision, crate::models::CryptoTrustDecision::Pending);
+        for decision in [
+            crate::models::CryptoTrustDecision::Rejected,
+            crate::models::CryptoTrustDecision::Trusted,
+        ] {
+            record.decision = decision;
+            crypto_trust_upsert(serde_json::json!({ "record": record }).to_string())
+                .await
+                .unwrap();
+            assert_eq!(discover().await.decision, decision);
+        }
+    });
+}
+
+#[cfg(feature = "crypto-openpgp")]
+fn autocrypt_test_keydata() -> String {
+    use sequoia_openpgp::serialize::SerializeInto as _;
+
+    let cert = openpgp_test_cert("alice@example.com");
+    base64::engine::general_purpose::STANDARD.encode(cert.to_vec().expect("serialize cert"))
+}
+
+#[cfg(not(feature = "crypto-openpgp"))]
+fn autocrypt_test_keydata() -> String {
+    base64::engine::general_purpose::STANDARD.encode(b"key")
+}

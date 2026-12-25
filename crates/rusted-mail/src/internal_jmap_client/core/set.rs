@@ -142,10 +142,13 @@ pub enum SetErrorType {
     CannotUnsend,
     #[serde(rename = "alreadyExists")]
     AlreadyExists,
-    #[serde(rename = "invalidScript")]
+    #[serde(rename = "invalidSieve")]
     InvalidScript,
-    #[serde(rename = "scriptIsActive")]
+    #[serde(rename = "sieveIsActive")]
     ScriptIsActive,
+    /// A type this client does not recognise.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl<O: SetObject> SetRequest<O> {
@@ -430,8 +433,9 @@ impl Display for SetErrorType {
             SetErrorType::ForbiddenToSend => write!(f, "forbiddenToSend"),
             SetErrorType::CannotUnsend => write!(f, "cannotUnsend"),
             SetErrorType::AlreadyExists => write!(f, "alreadyExists"),
-            SetErrorType::InvalidScript => write!(f, "invalidScript"),
-            SetErrorType::ScriptIsActive => write!(f, "scriptIsActive"),
+            SetErrorType::InvalidScript => write!(f, "invalidSieve"),
+            SetErrorType::ScriptIsActive => write!(f, "sieveIsActive"),
+            SetErrorType::Other(other) => f.write_str(other),
         }
     }
 }

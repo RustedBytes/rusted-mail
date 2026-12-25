@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 description = "Protocol and storage engine for IMAP, SMTP, POP3, and JMAP mail clients"
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/rusted-mail"
 readme = "README.md"
 license.workspace = true
@@ -55,7 +54,7 @@ crypto-smime = [
 crate-type = ["rlib"]
 
 [dependencies]
-async-compression = { version = "0.4.43", features = ["tokio", "zlib"] }
+async-compression = { version = "0.4.43", features = ["tokio", "deflate"] }
 async-stream = "0.3"
 base64 = "0.22.1"
 bytes = "1.12"

@@ -40,15 +40,17 @@ use crate::local_store::{
     upsert_crypto_trust_record, upsert_local_messages,
 };
 use crate::mail::{
-    ComposedOutboundMessage, SmtpSendError, SpecialFolderAction, attachment_chunk_from_raw,
-    attachment_from_raw, body_from_raw_with_options, check_smtp_over_vetted_addrs,
-    compose_outbound_message, compose_send_and_save_message, ensure_attachment_size,
-    ensure_send_attachment_limits, forward_to_send_request, mailbox_change_event, parse_flag,
-    parse_mailbox_list, parse_mailbox_quota, parse_mailbox_status, parse_namespace,
-    parse_thread_response, reply_to_send_request, search_query_from_request,
-    send_smtp_over_vetted_addrs, sender_policy_identities, sort_criteria_from_request,
-    special_folder_target, special_folders, summary_from_fetch, thread_algorithm_from_request,
-    uid_set_difference, validate_uid_set, xoauth2_initial_response,
+    ComposedOutboundMessage, MAX_EXPANDED_UID_SET_VALUES, SmtpSendError, SpecialFolderAction,
+    attachment_chunk_from_raw, attachment_from_raw, attachment_source_message,
+    body_from_raw_with_options, check_smtp_over_vetted_addrs, compact_uid_set,
+    compose_draft_message, compose_outbound_message, compose_send_and_save_message,
+    ensure_attachment_size, ensure_send_attachment_limits, forward_to_send_request,
+    mailbox_change_event, parse_flag, parse_mailbox_list, parse_mailbox_quota,
+    parse_mailbox_status, parse_namespace, parse_thread_response, reply_to_send_request,
+    search_query_from_request, send_smtp_over_vetted_addrs, sender_policy_identities,
+    sort_criteria_from_request, special_folder_target, special_folders, summary_from_fetch,
+    thread_algorithm_from_request, uid_set_difference, validate_flag, validate_uid_set,
+    xoauth2_initial_response,
 };
 use crate::models::{
     AccountConfig, AttachmentChunk, AttachmentChunkRequest, AttachmentData, BodyOptions,
@@ -112,6 +114,18 @@ enum ImapState {
         session: SelectedSession,
     },
     Disconnected,
+}
+
+impl ImapState {
+    /// Whether the connection is gone, or unusable after a failed or
+    /// cancelled command, so that a new one has to be opened.
+    fn needs_reconnect(&self) -> bool {
+        match self {
+            Self::Authenticated(session) => session.is_broken(),
+            Self::Selected { session, .. } => session.is_broken(),
+            Self::Disconnected => true,
+        }
+    }
 }
 
 struct MailSession {
@@ -217,17 +231,17 @@ pub async fn check_smtp_connection(account_json: String) -> Result<Value, MailJn
     match tokio::time::timeout(timeout, async {
         validate_runtime_host_target(&smtp.host, "smtp.host", &config)
             .await
-            .map_err(SmtpSendError::InvalidRequest)?;
+            .map_err(SmtpSendError::Other)?;
         let addrs = resolve_runtime_host_socket_addrs(&smtp.host, "smtp.host", smtp.port, &config)
             .await
-            .map_err(SmtpSendError::InvalidRequest)?;
+            .map_err(SmtpSendError::Other)?;
         check_smtp_over_vetted_addrs(
             &account,
             &smtp,
             &config.sending.allowed_smtp_auth_mechanisms,
             &addrs,
             timeout,
-            &decode_custom_trust_anchors(&config).map_err(SmtpSendError::InvalidRequest)?,
+            &decode_custom_trust_anchors(&config).map_err(SmtpSendError::Other)?,
         )
         .await
     })
@@ -237,8 +251,10 @@ pub async fn check_smtp_connection(account_json: String) -> Result<Value, MailJn
             "SMTP connection check timed out".to_string(),
         )),
         Ok(Ok(())) => Ok(json!({ "ok": true })),
-        Ok(Err(SmtpSendError::InvalidRequest(error))) => Err(error),
-        Ok(Err(SmtpSendError::Smtp(error))) => Err(MailJniError::Server(error.to_string())),
+        Ok(Err(SmtpSendError::Other(error))) => Err(error),
+        Ok(Err(SmtpSendError::Auth(error) | SmtpSendError::Smtp(error))) => {
+            Err(MailJniError::Server(error.to_string()))
+        }
     }
 }
 
@@ -475,6 +491,7 @@ pub async fn capabilities(
     with_session(session_id, |session| async move {
         debug!(session_id, refresh, "reading IMAP capabilities");
         let mut locked = session.lock().await;
+        ensure_connected(&mut locked).await?;
         if refresh {
             let mut retried = false;
             loop {
@@ -678,10 +695,29 @@ where
 
 async fn reconnect_locked(session_id: i64, session: &mut MailSession) -> Result<(), MailJniError> {
     warn!(session_id, "reconnecting IMAP session");
-    let auth = connect_imap(&mut session.account).await?;
-    session.imap = ImapState::Authenticated(auth);
-    session.qresync_enabled = false;
+    reconnect(session).await?;
     info!(session_id, "IMAP session reconnected");
+    Ok(())
+}
+
+async fn reconnect(session: &mut MailSession) -> Result<(), MailJniError> {
+    session.imap = ImapState::Disconnected;
+    session.qresync_enabled = false;
+    let timeout = Duration::from_millis(session.account.imap.timeout_ms);
+    let auth = tokio::time::timeout(timeout, connect_imap(&mut session.account))
+        .await
+        .map_err(|_| MailJniError::Network("IMAP connection timed out".to_string()))??;
+    session.imap = ImapState::Authenticated(auth);
+    Ok(())
+}
+
+/// Replace a missing or unusable connection. Without this a session would
+/// stay unusable after any error that dropped its connection.
+async fn ensure_connected(session: &mut MailSession) -> Result<(), MailJniError> {
+    if session.imap.needs_reconnect() {
+        warn!("IMAP connection is unusable; reconnecting");
+        reconnect(session).await?;
+    }
     Ok(())
 }
 
@@ -697,6 +733,7 @@ async fn store_flag(
     enabled: bool,
 ) -> Result<Value, MailJniError> {
     validate_uid_set(&uid_set)?;
+    validate_flag(&flag)?;
     with_session(session_id, |session| async move {
         debug!(session_id, mailbox = %mailbox, uid_set = %uid_set, flag = %flag, enabled, "storing message flag");
         let mut locked = session.lock().await;
@@ -721,18 +758,42 @@ async fn store_flag(
 }
 
 async fn ensure_authenticated(session: &mut MailSession) -> Result<(), MailJniError> {
+    ensure_connected(session).await?;
     let imap = std::mem::replace(&mut session.imap, ImapState::Disconnected);
     session.imap = match imap {
-        ImapState::Authenticated(auth) => ImapState::Authenticated(auth),
         ImapState::Selected {
-            session: selected, ..
+            mailbox,
+            read_only,
+            session: selected,
         } => {
             debug!("unselecting mailbox to return IMAP session to authenticated state");
-            ImapState::Authenticated(selected.unselect().await.map_err(map_imap_error)?)
+            ImapState::Authenticated(unselect_mailbox(selected, &mailbox, read_only).await?)
         }
-        ImapState::Disconnected => return Err(MailJniError::NotFound),
+        other => other,
     };
     Ok(())
+}
+
+/// Deselect a mailbox without expunging it, also on servers without UNSELECT.
+async fn unselect_mailbox(
+    mut selected: SelectedSession,
+    mailbox: &str,
+    read_only: bool,
+) -> Result<AuthSession, MailJniError> {
+    if selected.supports_unselect() {
+        return selected.unselect().await.map_err(map_imap_error);
+    }
+    if !read_only {
+        // CLOSE expunges unless the mailbox was opened by EXAMINE
+        // (RFC 3501 §6.4.2).
+        match selected.open_mailbox(mailbox, true).await {
+            Ok(()) => {}
+            // A failed EXAMINE leaves no mailbox selected.
+            Err(ClientError::CommandFailed(_)) => return Ok(selected.transition_state()),
+            Err(error) => return Err(map_imap_error(error)),
+        }
+    }
+    selected.close_mailbox().await.map_err(map_imap_error)
 }
 
 async fn select_mailbox_locked(
@@ -740,6 +801,7 @@ async fn select_mailbox_locked(
     mailbox: &str,
     read_only: bool,
 ) -> Result<(), MailJniError> {
+    ensure_connected(session).await?;
     let already_selected = matches!(
         &session.imap,
         ImapState::Selected {
@@ -752,25 +814,40 @@ async fn select_mailbox_locked(
         debug!(mailbox, read_only, "mailbox already selected");
         return Ok(());
     }
-    ensure_authenticated(session).await?;
-    let imap = std::mem::replace(&mut session.imap, ImapState::Disconnected);
-    let ImapState::Authenticated(auth) = imap else {
-        return Err(MailJniError::NotFound);
+    debug!(mailbox, read_only, "opening mailbox");
+    // Until the command completes the state is unknown, also if this future
+    // is dropped. SELECT and EXAMINE deselect any previous mailbox.
+    let (imap, result) = match std::mem::replace(&mut session.imap, ImapState::Disconnected) {
+        ImapState::Authenticated(imap) => open_mailbox(imap, mailbox, read_only).await,
+        ImapState::Selected { session: imap, .. } => open_mailbox(imap, mailbox, read_only).await,
+        ImapState::Disconnected => return Err(MailJniError::NotFound),
     };
-    let selected = if read_only {
-        debug!(mailbox, "examining mailbox");
-        auth.examine(mailbox).await
-    } else {
-        debug!(mailbox, "selecting mailbox read-write");
-        auth.select(mailbox).await
+    session.imap = imap;
+    result.map_err(map_imap_error)
+}
+
+async fn open_mailbox<S>(
+    mut imap: Session<S, Tls>,
+    mailbox: &str,
+    read_only: bool,
+) -> (ImapState, Result<(), ClientError>) {
+    match imap.open_mailbox(mailbox, read_only).await {
+        Ok(()) => (
+            ImapState::Selected {
+                mailbox: mailbox.to_string(),
+                read_only,
+                session: imap.transition_state(),
+            },
+            Ok(()),
+        ),
+        // The server refused: the connection stays authenticated, with no
+        // mailbox selected (RFC 3501 §6.3.1).
+        Err(error @ ClientError::CommandFailed(_)) => (
+            ImapState::Authenticated(imap.transition_state()),
+            Err(error),
+        ),
+        Err(error) => (ImapState::Disconnected, Err(error)),
     }
-    .map_err(map_imap_error)?;
-    session.imap = ImapState::Selected {
-        mailbox: mailbox.to_string(),
-        read_only,
-        session: selected,
-    };
-    Ok(())
 }
 
 fn selected_mut(session: &mut MailSession) -> Result<&mut SelectedSession, MailJniError> {

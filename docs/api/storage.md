@@ -222,6 +222,23 @@ Replay is not an exactly-once delivery guarantee. Persist and inspect operation
 status, retain server conflict information, and design UI actions so a retry is
 safe. A replay requires a connected client for the same account.
 
+- Replays for one account run one at a time. An overlapping call waits and then
+  processes whatever is still pending.
+- If the connection or session is lost, replay stops early. The operation stays
+  `PENDING` with `lastError` set, and `remainingPending` is greater than zero.
+  Reconnect and replay again.
+- A `SEND` whose connection fails is marked `FAILED`, because the server may
+  already have accepted the message. Check the Sent mailbox or ask the user
+  before queueing it again.
+- If the process stops, or the call is cancelled, after the server accepted an
+  operation but before its status was saved, the operation stays `PENDING` and
+  the next replay repeats it. For `SEND` this can deliver a duplicate.
+- Replaying an operation advances `baseModSeq` of later pending operations that
+  shared its base, so only changes made elsewhere are reported as conflicts.
+
+When a saved mailbox state changes `uidValidity`, messages cached for that
+mailbox under the old value are removed, because their UIDs are no longer valid.
+
 Convenience helpers:
 
 ```kotlin

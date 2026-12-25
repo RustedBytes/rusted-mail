@@ -11,13 +11,14 @@ use base64::Engine as _;
 use imap_rs::client::{Flag, SearchKey, SearchQuery};
 use lettre::address::Envelope;
 use lettre::message::{
-    Attachment as LettreAttachment, Mailbox, Message, MessageBuilder, MultiPart, SinglePart,
-    header::{ContentType, HeaderName, HeaderValue},
+    Attachment as LettreAttachment, Body, Mailbox, Message, MessageBuilder, MultiPart, SinglePart,
+    header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
 };
 use lettre::transport::smtp::{
     authentication::{Credentials as SmtpCredentials, Mechanism},
     client::{AsyncSmtpConnection, Certificate as SmtpCertificate, TlsParameters},
-    extension::ClientId,
+    commands::{Data, Mail, Rcpt},
+    extension::{ClientId, Extension, MailBodyParameter, MailParameter},
     response::Response as SmtpResponse,
 };
 #[cfg(test)]
@@ -32,11 +33,12 @@ use crate::crypto::{
 use crate::error::MailJniError;
 use crate::models::{
     AccountConfig, Attachment as MailAttachment, AttachmentChunk, AttachmentData, AttachmentInfo,
-    BodyOptions, Credential, ForwardRequest, HeaderEntry, ImapNamespace, MailboxChangeEvent,
-    MailboxChangeKind, MailboxInfo, MailboxQuota, MailboxStats, MessageBody, MessageCryptoStatus,
-    MessageHeader, MessagePriority, MessageSummary, MessageThread, NamespaceEntry, QuotaResource,
-    ReplyRequest, SearchRequest, SendRequest, ServerConfig, SmtpAuthMechanism, SortCriterion,
-    SortRequest, SpecialFolders, SpecialUse, ThreadAlgorithm, ThreadRequest, TlsMode,
+    BodyOptions, Credential, CryptoDecryptionOptions, ForwardRequest, HeaderEntry, ImapNamespace,
+    MailboxChangeEvent, MailboxChangeKind, MailboxInfo, MailboxQuota, MailboxStats, MessageBody,
+    MessageCryptoStatus, MessageHeader, MessagePriority, MessageSummary, MessageThread,
+    NamespaceEntry, QuotaResource, ReplyRequest, SearchRequest, SendRequest, ServerConfig,
+    SmtpAuthMechanism, SortCriterion, SortRequest, SpecialFolders, SpecialUse, ThreadAlgorithm,
+    ThreadRequest, TlsMode,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +65,11 @@ pub(crate) struct SendAndSaveComposition {
 
 #[derive(Debug)]
 pub(crate) enum SmtpSendError {
-    InvalidRequest(MailJniError),
+    /// The operation failed for a reason that new credentials cannot fix.
+    Other(MailJniError),
+    /// Authentication failed before any message was submitted, so retrying
+    /// with a refreshed credential cannot deliver a duplicate.
+    Auth(lettre::transport::smtp::Error),
     Smtp(lettre::transport::smtp::Error),
 }
 
@@ -80,6 +86,7 @@ mod mailbox;
 mod message;
 mod outbound;
 mod search;
+mod smtp_starttls;
 
 pub(crate) use mailbox::*;
 use message::attachment_content_bytes;

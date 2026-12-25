@@ -15,15 +15,15 @@ use crate::local_store::{
     store_sync_pull, store_sync_push,
 };
 use crate::mail::{
-    SpecialFolderAction, attachment_chunk_from_raw, attachment_from_raw, body_from_raw,
-    body_from_raw_with_options, build_message, build_smtp_transport, compose_outbound_message,
-    ensure_attachment_size, ensure_send_attachment_limits, expand_uid_set_values,
-    forward_to_send_request, mailbox_change_event, parse_flag, parse_mailbox_list,
-    parse_mailbox_quota, parse_mailbox_status, parse_namespace, parse_search_query,
-    parse_thread_response, reply_to_send_request, search_query_from_request,
-    sort_criteria_from_request, special_folder_target, special_folders, summary_from_fetch,
-    thread_algorithm_from_request, uid_set_difference, validate_sort_charset, validate_uid_set,
-    xoauth2_initial_response,
+    SpecialFolderAction, attachment_chunk_from_raw, attachment_from_raw, attachment_source_message,
+    body_from_raw, body_from_raw_with_options, build_message, build_smtp_transport,
+    compose_draft_message, compose_outbound_message, ensure_attachment_size,
+    ensure_send_attachment_limits, expand_uid_set_values, forward_to_send_request,
+    mailbox_change_event, parse_flag, parse_mailbox_list, parse_mailbox_quota,
+    parse_mailbox_status, parse_namespace, parse_search_query, parse_thread_response,
+    reply_to_send_request, search_query_from_request, sort_criteria_from_request,
+    special_folder_target, special_folders, summary_from_fetch, thread_algorithm_from_request,
+    uid_set_difference, validate_sort_charset, validate_uid_set, xoauth2_initial_response,
 };
 #[cfg(any(feature = "crypto-openpgp", feature = "crypto-smime"))]
 use crate::models::CryptoDecryptionOptions;
@@ -105,6 +105,7 @@ include!("tests/trust.rs");
 include!("tests/configuration.rs");
 include!("tests/transport.rs");
 include!("tests/composition.rs");
+include!("tests/smtp.rs");
 include!("tests/mailbox.rs");
 include!("tests/parsing.rs");
 include!("tests/crypto_messages.rs");

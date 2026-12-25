@@ -154,6 +154,16 @@ pub(crate) async fn save_local_mailbox_state(
         if let Some(existing) = snapshot.mailbox_states.iter_mut().find(|existing| {
             existing.account_id == state.account_id && existing.mailbox == state.mailbox
         }) {
+            // RFC 3501 section 2.3.1.1: a new UIDVALIDITY invalidates every cached UID.
+            if let (Some(previous), Some(current)) = (existing.uid_validity, state.uid_validity)
+                && previous != current
+            {
+                snapshot.messages.retain(|message| {
+                    message.account_id != state.account_id
+                        || message.mailbox != state.mailbox
+                        || message.uid_validity == Some(current)
+                });
+            }
             *existing = state;
         } else {
             snapshot.mailbox_states.push(state);
@@ -183,20 +193,12 @@ pub(crate) async fn cache_summaries(account_id: &str, mailbox: &str, summaries: 
         return;
     };
     let result = update_locked_snapshot(&backend, |snapshot| {
+        let uid_validity = known_uid_validity(snapshot, account_id, mailbox);
         for summary in summaries {
             let Some(uid) = summary.uid else {
                 continue;
             };
-            let mut existing = snapshot
-                .messages
-                .iter()
-                .find(|message| {
-                    message.account_id == account_id
-                        && message.mailbox == mailbox
-                        && message.uid == uid
-                })
-                .cloned()
-                .unwrap_or_else(|| empty_record(account_id, mailbox, uid));
+            let mut existing = record_to_update(snapshot, account_id, mailbox, uid, uid_validity);
             merge_summary(&mut existing, summary);
             existing.updated_at_ms = now_ms();
             upsert_message(snapshot, existing);
@@ -214,16 +216,8 @@ pub(crate) async fn cache_body(account_id: &str, mailbox: &str, body: &MessageBo
         return;
     };
     let result = update_locked_snapshot(&backend, |snapshot| {
-        let mut existing = snapshot
-            .messages
-            .iter()
-            .find(|message| {
-                message.account_id == account_id
-                    && message.mailbox == mailbox
-                    && message.uid == body.uid
-            })
-            .cloned()
-            .unwrap_or_else(|| empty_record(account_id, mailbox, body.uid));
+        let uid_validity = known_uid_validity(snapshot, account_id, mailbox);
+        let mut existing = record_to_update(snapshot, account_id, mailbox, body.uid, uid_validity);
         merge_body(&mut existing, body);
         existing.updated_at_ms = now_ms();
         upsert_message(snapshot, existing);
@@ -233,6 +227,40 @@ pub(crate) async fn cache_body(account_id: &str, mailbox: &str, body: &MessageBo
     if let Err(error) = result {
         warn!(error = %error, "failed to cache message body");
     }
+}
+
+fn known_uid_validity(snapshot: &StoreSnapshot, account_id: &str, mailbox: &str) -> Option<u64> {
+    snapshot
+        .mailbox_states
+        .iter()
+        .find(|state| state.account_id == account_id && state.mailbox == mailbox)
+        .and_then(|state| state.uid_validity)
+}
+
+/// Returns the cached record to merge into, or an empty one when nothing is
+/// cached or the cached UID belongs to a different UIDVALIDITY.
+fn record_to_update(
+    snapshot: &StoreSnapshot,
+    account_id: &str,
+    mailbox: &str,
+    uid: u32,
+    uid_validity: Option<u64>,
+) -> LocalMessageRecord {
+    let mut record = snapshot
+        .messages
+        .iter()
+        .find(|message| {
+            message.account_id == account_id && message.mailbox == mailbox && message.uid == uid
+        })
+        .filter(|message| {
+            uid_validity.is_none()
+                || message.uid_validity.is_none()
+                || message.uid_validity == uid_validity
+        })
+        .cloned()
+        .unwrap_or_else(|| empty_record(account_id, mailbox, uid));
+    record.uid_validity = uid_validity.or(record.uid_validity);
+    record
 }
 
 fn upsert_message(snapshot: &mut StoreSnapshot, message: LocalMessageRecord) {

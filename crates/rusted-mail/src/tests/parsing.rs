@@ -301,7 +301,14 @@ fn message_body_verifies_openpgp_signed_attached_mime() {
     assert_eq!(body.crypto.protocol, Some(CryptoProtocol::Openpgp));
     assert!(body.crypto.signed);
     assert_eq!(body.crypto.signature_status, CryptoSignatureStatus::Valid);
-    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Satisfied);
+    // The text next to the signed part is not protected by its signature.
+    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Failed);
+    assert!(
+        body.crypto
+            .errors
+            .iter()
+            .any(|error| error == crate::crypto::PARTIAL_SIGNATURE_ERROR)
+    );
 }
 
 #[test]
@@ -421,7 +428,14 @@ fn message_body_verifies_smime_signed_attached_mime() {
     assert_eq!(body.crypto.protocol, Some(CryptoProtocol::Smime));
     assert!(body.crypto.signed);
     assert_eq!(body.crypto.signature_status, CryptoSignatureStatus::Valid);
-    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Satisfied);
+    // The text next to the signed part is not protected by its signature.
+    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Failed);
+    assert!(
+        body.crypto
+            .errors
+            .iter()
+            .any(|error| error == crate::crypto::PARTIAL_SIGNATURE_ERROR)
+    );
 }
 
 #[cfg(feature = "crypto-smime")]
@@ -510,5 +524,12 @@ fn message_body_verifies_smime_opaque_signed_attached_mime() {
     assert_eq!(body.crypto.protocol, Some(CryptoProtocol::Smime));
     assert!(body.crypto.signed);
     assert_eq!(body.crypto.signature_status, CryptoSignatureStatus::Valid);
-    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Satisfied);
+    // The text next to the signed part is not protected by its signature.
+    assert_eq!(body.crypto.policy_status, CryptoPolicyStatus::Failed);
+    assert!(
+        body.crypto
+            .errors
+            .iter()
+            .any(|error| error == crate::crypto::PARTIAL_SIGNATURE_ERROR)
+    );
 }

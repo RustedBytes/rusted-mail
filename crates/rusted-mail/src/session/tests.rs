@@ -415,5 +415,336 @@ async fn mailbox_stats_omits_highestmodseq_without_condstore() {
     let stats = client.await.unwrap().unwrap();
     assert_eq!(stats.messages, Some(2));
     assert_eq!(stats.highest_mod_seq, None);
-    close_session(session_id).await.unwrap();
+    // Answer LOGOUT, otherwise closing waits for the full command timeout.
+    let close = tokio::spawn(close_session(session_id));
+    let command = read_imap_command(&mut server_io).await;
+    assert!(command.contains("LOGOUT"), "{command}");
+    write_tagged_ok(&mut server_io, &imap_tag(&command), None).await;
+    close.await.unwrap().unwrap();
+}
+
+/// Answer the next command with `untagged` lines and a tagged `status`.
+async fn respond(server: &mut DuplexStream, expected: &str, untagged: &str, status: &str) {
+    let command = read_imap_command(server).await;
+    let tag = imap_tag(&command);
+    assert_eq!(command.trim_end(), format!("{tag} {expected}"));
+    let reply = format!("{untagged}{tag} {status}\r\n");
+    server.write_all(reply.as_bytes()).await.unwrap();
+}
+
+fn register_session(session: MailSession) -> i64 {
+    let session_id = next_random_positive_id(&NEXT_SESSION_ID, |id| {
+        SESSIONS.read().unwrap().contains_key(&id)
+    });
+    SESSIONS
+        .write()
+        .unwrap()
+        .insert(session_id, Arc::new(Mutex::new(session)));
+    session_id
+}
+
+#[tokio::test]
+async fn refused_select_keeps_session_usable() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1").await;
+    let client = async {
+        select_mailbox_locked(&mut session, "INBOX", true)
+            .await
+            .unwrap();
+        let error = select_mailbox_locked(&mut session, "Gone", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MailJniError::Server(_)), "{error}");
+        assert!(matches!(session.imap, ImapState::Authenticated(_)));
+        select_mailbox_locked(&mut session, "INBOX", false)
+            .await
+            .unwrap();
+    };
+    let server = async {
+        // No UNSELECT between mailboxes: SELECT and EXAMINE imply it.
+        respond(&mut server, "EXAMINE \"INBOX\"", "", "OK done").await;
+        respond(&mut server, "EXAMINE \"Gone\"", "", "NO no such mailbox").await;
+        respond(&mut server, "SELECT \"INBOX\"", "", "OK done").await;
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test]
+async fn leaving_mailbox_without_unselect_does_not_expunge() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1").await;
+    let client = async {
+        select_mailbox_locked(&mut session, "INBOX", false)
+            .await
+            .unwrap();
+        ensure_authenticated(&mut session).await.unwrap();
+        assert!(matches!(session.imap, ImapState::Authenticated(_)));
+    };
+    let server = async {
+        respond(&mut server, "SELECT \"INBOX\"", "", "OK done").await;
+        respond(&mut server, "EXAMINE \"INBOX\"", "", "OK done").await;
+        respond(&mut server, "CLOSE", "", "OK done").await;
+    };
+    tokio::join!(client, server);
+}
+
+fn incremental_request() -> SyncRequest {
+    SyncRequest {
+        mailbox: "INBOX".to_string(),
+        known_uid_validity: Some(99),
+        last_uid: Some(12),
+        last_mod_seq: Some(7_011_231_000),
+        known_uid_set: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn condstore_sync_reports_changes_and_no_phantom_new_message() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1 CONDSTORE").await;
+    let request = incremental_request();
+    let server = async {
+        respond(
+            &mut server,
+            "STATUS \"INBOX\" (UIDNEXT UIDVALIDITY HIGHESTMODSEQ)",
+            "* STATUS INBOX (UIDNEXT 13 UIDVALIDITY 99 HIGHESTMODSEQ 7011231777)\r\n",
+            "OK done",
+        )
+        .await;
+        respond(&mut server, "EXAMINE \"INBOX\"", "", "OK done").await;
+        respond(
+            &mut server,
+            "UID SEARCH UID 13:*",
+            "* SEARCH 12\r\n",
+            "OK done",
+        )
+        .await;
+        respond(
+            &mut server,
+            "UID SEARCH MODSEQ 7011231000",
+            "* SEARCH 2 5 (MODSEQ 7011231777)\r\n",
+            "OK done",
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(sync_mailbox_locked(&mut session, &request, true), server);
+    let SyncMailboxAttempt::Complete(sync) = result.unwrap() else {
+        panic!("expected completed sync");
+    };
+    assert_eq!(sync.highest_mod_seq, Some(7_011_231_777));
+    assert_eq!(sync.uid_validity, Some(99));
+    assert_eq!(sync.changed_uids, [2, 5]);
+    assert!(sync.new_uids.is_empty(), "{:?}", sync.new_uids);
+}
+
+#[tokio::test]
+async fn sync_detects_changed_and_missing_uid_validity() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1 CONDSTORE").await;
+    let request = incremental_request();
+    let expected = "STATUS \"INBOX\" (UIDNEXT UIDVALIDITY HIGHESTMODSEQ)";
+    let status = "* STATUS INBOX (UIDNEXT 1 UIDVALIDITY 100 HIGHESTMODSEQ 7011231777)\r\n";
+    let (result, ()) = tokio::join!(
+        sync_mailbox_locked(&mut session, &request, true),
+        respond(&mut server, expected, status, "OK done")
+    );
+    assert!(matches!(
+        result.unwrap(),
+        SyncMailboxAttempt::Complete(SyncResult {
+            requires_full_resync: true,
+            ..
+        })
+    ));
+
+    let (result, ()) = tokio::join!(
+        sync_mailbox_locked(&mut session, &request, true),
+        respond(&mut server, expected, "", "OK done")
+    );
+    assert!(matches!(result, Err(MailJniError::Server(_))));
+}
+
+#[test]
+fn oversized_vanished_response_is_not_expanded() {
+    let parsed = parse_qresync_frames(&[b"* VANISHED (EARLIER) 1:4294967295\r\n".to_vec()]);
+    assert!(parsed.vanished_overflow);
+
+    let parsed = parse_qresync_frames(&[b"* VANISHED (EARLIER) 3:1,7\r\n".to_vec()]);
+    assert!(!parsed.vanished_overflow);
+    assert_eq!(parsed.vanished_uids, [1, 2, 3, 7]);
+}
+
+#[tokio::test]
+async fn move_without_move_extension_expunges_only_with_uidplus() {
+    for uidplus in [true, false] {
+        let capabilities = if uidplus {
+            "IMAP4rev1 UIDPLUS"
+        } else {
+            "IMAP4rev1"
+        };
+        let (session, mut server) = authenticated_mail_session(capabilities).await;
+        let session_id = register_session(session);
+        let request = json!({ "mailbox": "INBOX", "uidSet": "5:*" }).to_string();
+        let server = async {
+            respond(&mut server, "SELECT \"INBOX\"", "", "OK done").await;
+            respond(
+                &mut server,
+                "UID SEARCH UID 5:*",
+                "* SEARCH 5 6 9\r\n",
+                "OK done",
+            )
+            .await;
+            respond(&mut server, "UID COPY 5:6,9 \"Archive\"", "", "OK done").await;
+            respond(
+                &mut server,
+                "UID STORE 5:6,9 +FLAGS (\\Deleted)",
+                "",
+                "OK done",
+            )
+            .await;
+            if uidplus {
+                respond(&mut server, "UID EXPUNGE 5:6,9", "", "OK done").await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            move_messages(session_id, request, "Archive".to_string()),
+            server
+        );
+        result.unwrap();
+        discard_session(session_id);
+    }
+}
+
+#[tokio::test]
+async fn idle_is_renewed_and_its_continuation_is_not_an_event() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1 IDLE").await;
+    let (result, ()) = tokio::join!(
+        select_mailbox_locked(&mut session, "INBOX", true),
+        respond(&mut server, "EXAMINE \"INBOX\"", "", "OK done")
+    );
+    result.unwrap();
+    let selected = selected_mut(&mut session).unwrap();
+
+    let server = async {
+        for event in ["", "* 3 EXISTS\r\n"] {
+            let command = read_imap_command(&mut server).await;
+            let tag = imap_tag(&command);
+            assert!(command.contains("IDLE"), "{command}");
+            let reply = format!("+ idling\r\n{event}");
+            server.write_all(reply.as_bytes()).await.unwrap();
+            assert_eq!(read_imap_command(&mut server).await, "DONE\r\n");
+            write_tagged_ok(&mut server, &tag, None).await;
+        }
+    };
+    let (result, ()) = tokio::join!(
+        search::collect_mailbox_changes(selected, 60_000, 1, Duration::from_millis(50)),
+        server
+    );
+    let (changes, timed_out) = result.unwrap();
+    assert!(!timed_out);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].raw, "* 3 EXISTS");
+}
+
+#[tokio::test]
+async fn cancelled_idle_wait_leaves_the_idle_state() {
+    let (mut session, mut server) = authenticated_mail_session("IMAP4rev1 IDLE").await;
+    let (result, ()) = tokio::join!(
+        select_mailbox_locked(&mut session, "INBOX", true),
+        respond(&mut server, "EXAMINE \"INBOX\"", "", "OK done")
+    );
+    result.unwrap();
+
+    let selected = selected_mut(&mut session).unwrap();
+    let idle_tag = tokio::select! {
+        _ = search::collect_mailbox_changes(selected, 60_000, 1, Duration::from_secs(60)) => {
+            panic!("IDLE wait must not complete")
+        }
+        tag = async {
+            let tag = imap_tag(&read_imap_command(&mut server).await);
+            server.write_all(b"+ idling\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tag
+        } => tag,
+    };
+    assert!(!session.imap.needs_reconnect());
+    assert_eq!(read_imap_command(&mut server).await, "DONE\r\n");
+    write_tagged_ok(&mut server, &idle_tag, None).await;
+
+    let (result, ()) = tokio::join!(
+        select_mailbox_locked(&mut session, "Archive", true),
+        respond(&mut server, "EXAMINE \"Archive\"", "", "OK done")
+    );
+    result.unwrap();
+}
+
+/// A TLS server that accepts AUTHENTICATE PLAIN and answers STATUS.
+async fn serve_imap_connection(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+) {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut stream = tokio::io::BufReader::new(acceptor.accept(tcp).await.unwrap());
+    let caps = "[CAPABILITY IMAP4rev1 AUTH=PLAIN]";
+    let greeting = format!("* OK {caps} ready\r\n");
+    stream.write_all(greeting.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = tokio::io::AsyncBufReadExt::read_line(&mut stream, &mut line).await;
+        if read.unwrap_or(0) == 0 {
+            return;
+        }
+        let tag = imap_tag(&line);
+        let reply = if line.contains("AUTHENTICATE") {
+            stream.write_all(b"+ \r\n").await.unwrap();
+            let mut payload = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut stream, &mut payload)
+                .await
+                .unwrap();
+            format!("{tag} OK {caps} welcome\r\n")
+        } else if line.contains("STATUS") {
+            format!("* STATUS INBOX (MESSAGES 3)\r\n{tag} OK done\r\n")
+        } else {
+            format!("{tag} OK done\r\n")
+        };
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disconnected_session_reconnects_on_next_operation() {
+    let _guard = crate::test_support::global_state_test_guard();
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_imap_connection(listener, Arc::new(tls).into()));
+
+    let mut config = RuntimeConfig::default();
+    config.network.allow_private_network_targets = Some(true);
+    config.security.custom_trust_anchor_der_base64 =
+        vec![base64::engine::general_purpose::STANDARD.encode(certificate.cert.der())];
+    let previous = std::mem::replace(&mut *runtime_config().lock().await, config);
+
+    let mut account = test_account();
+    account.imap.host = "127.0.0.1".to_string();
+    account.imap.port = port;
+    let session_id = register_session(MailSession {
+        account,
+        imap: ImapState::Disconnected,
+        qresync_enabled: true,
+    });
+    let stats = mailbox_stats(session_id, "INBOX".to_string()).await;
+    let closed = close_session(session_id).await;
+    *runtime_config().lock().await = previous;
+
+    assert_eq!(stats.unwrap().messages, Some(3));
+    closed.unwrap();
+    server.await.unwrap();
 }

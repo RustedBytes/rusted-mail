@@ -363,7 +363,7 @@ pub(crate) async fn bootstrap_crypto_trust_candidates(
             {
                 continue;
             }
-            upsert_crypto_trust_record_in_snapshot(snapshot, record);
+            merge_discovered_trust_record(snapshot, record);
         }
         Ok(())
     })
@@ -381,11 +381,12 @@ use discovery::{
 use records::{
     active_crypto_trust_record, crypto_trust_record_matches_protocol,
     crypto_trust_record_matches_scope, default_crypto_trust_policy_with_config,
-    normalize_crypto_trust_policy, normalize_crypto_trust_record, normalize_domain,
-    normalize_identity, normalize_scope_value, protocol_record_part, push_unique_material,
-    push_unique_strings, record_matches_any_signer, snapshot_has_non_pending_signer,
-    source_record_prefix, stable_hash_hex, upsert_crypto_trust_record_in_snapshot,
-    validate_crypto_trust_record, validate_public_crypto_material,
+    merge_discovered_trust_record, normalize_crypto_trust_policy, normalize_crypto_trust_record,
+    normalize_domain, normalize_identity, normalize_scope_value, protocol_record_part,
+    push_unique_material, push_unique_strings, record_matches_any_signer,
+    snapshot_has_non_pending_signer, source_record_prefix, stable_hash_hex,
+    upsert_crypto_trust_record_in_snapshot, validate_crypto_trust_record,
+    validate_public_crypto_material,
 };
 pub(crate) use revocation::apply_crypto_revocation_policy;
 

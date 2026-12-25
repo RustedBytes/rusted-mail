@@ -17,10 +17,10 @@ use crate::dns_config::reqwest_client_builder_customizer_with_config;
 use crate::error::MailJniError;
 use crate::models::{
     Credential, JmapAccountInfo, JmapConfig, JmapEmail, JmapEmailAddress, JmapEmailBodyPart,
-    JmapEmailImportRequest, JmapEmailQueryRequest, JmapEmailSetKeywordsRequest,
-    JmapEmailSetMailboxesRequest, JmapEmailSort, JmapMailbox, JmapMailboxCreateRequest,
-    JmapMailboxQueryRequest, JmapMailboxRights, JmapOpenSessionResponse, JmapQueryResult,
-    JmapSessionInfo, RuntimeConfig,
+    JmapEmailImportRequest, JmapEmailQueryOptions, JmapEmailQueryRequest,
+    JmapEmailSetKeywordsRequest, JmapEmailSetMailboxesRequest, JmapEmailSort, JmapMailbox,
+    JmapMailboxCreateRequest, JmapMailboxQueryRequest, JmapMailboxRights, JmapOpenSessionResponse,
+    JmapQueryResult, JmapSessionInfo, RuntimeConfig,
 };
 use crate::network_security::validate_runtime_host_target;
 use crate::runtime::next_random_positive_id;
@@ -65,8 +65,13 @@ pub async fn jmap_open_session(
         .connect(session_url.as_str())
         .await
         .map_err(map_jmap_error)?;
+    validate_jmap_endpoint_hosts(client.endpoint_hosts(), &runtime_config).await?;
     if let Some(default_account_id) = config.default_account_id {
         client.set_default_account_id(default_account_id);
+    } else if client.default_account_id().is_empty() {
+        return Err(MailJniError::Server(
+            "server did not advertise a default mail account; set defaultAccountId".to_string(),
+        ));
     }
     let default_account_id = client.default_account_id().to_string();
     let session_id = next_random_positive_id(&NEXT_JMAP_SESSION_ID, |id| {
@@ -141,12 +146,12 @@ pub async fn jmap_session_info(session_id: i64) -> Result<JmapSessionInfo, MailJ
 
 pub async fn jmap_refresh_session(session_id: i64) -> Result<JmapSessionInfo, MailJniError> {
     with_jmap_session(session_id, |session| async move {
-        session
-            .lock()
-            .await
-            .refresh_session()
-            .await
-            .map_err(map_jmap_error)?;
+        let runtime = crate::dns_config::current_runtime_config().await;
+        let mut client = session.lock().await;
+        let fetched = client.fetch_session().await.map_err(map_jmap_error)?;
+        validate_jmap_endpoint_hosts(fetched.hosts(), &runtime).await?;
+        client.install_session(fetched);
+        drop(client);
         jmap_session_info(session_id).await
     })
     .await
@@ -166,21 +171,14 @@ pub async fn jmap_list_mailboxes(
             None
         };
         let ids = client
-            .mailbox_query(filter, sort)
+            .mailbox_query_all(filter, sort)
             .await
-            .map_err(map_jmap_error)?
-            .take_ids();
-        let mut mailboxes = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(mailbox) = client
-                .mailbox_get(&id, None::<Vec<mailbox::Property>>)
-                .await
-                .map_err(map_jmap_error)?
-            {
-                mailboxes.push(mailbox_to_model(&mailbox));
-            }
-        }
-        Ok(mailboxes)
+            .map_err(map_jmap_error)?;
+        let mailboxes = client
+            .mailbox_get_many(&ids)
+            .await
+            .map_err(map_jmap_error)?;
+        Ok(mailboxes.iter().map(mailbox_to_model).collect())
     })
     .await
 }
@@ -211,17 +209,18 @@ pub async fn jmap_create_mailbox(
         .map_err(|e| MailJniError::InvalidRequest(e.to_string()))?;
     validate_non_empty("name", &request.name)?;
     with_jmap_session(session_id, |session| async move {
+        let role = role_from_optional(request.role.as_deref())?;
         let mailbox = session
             .lock()
             .await
             .mailbox_create(
-                request.name,
-                request.parent_id,
-                role_from_optional(request.role.as_deref())?,
+                request.name.clone(),
+                request.parent_id.clone(),
+                role.clone(),
             )
             .await
             .map_err(map_jmap_error)?;
-        Ok(mailbox_to_model(&mailbox))
+        Ok(created_mailbox_to_model(&mailbox, request, role))
     })
     .await
 }
@@ -237,10 +236,15 @@ pub async fn jmap_rename_mailbox(
         let updated = session
             .lock()
             .await
-            .mailbox_rename(&mailbox_id, name)
+            .mailbox_rename(&mailbox_id, name.clone())
             .await
             .map_err(map_jmap_error)?;
-        Ok(updated.as_ref().map(mailbox_to_model))
+        Ok(updated.as_ref().map(|mailbox| {
+            let mut model = mailbox_to_model(mailbox);
+            fill_if_empty(&mut model.id, mailbox_id);
+            model.name.get_or_insert(name);
+            model
+        }))
     })
     .await
 }
@@ -268,10 +272,11 @@ pub async fn jmap_query_emails(
     request_json: String,
 ) -> Result<JmapQueryResult, MailJniError> {
     let request: JmapEmailQueryRequest = empty_object_if_blank(&request_json)?;
+    let options: JmapEmailQueryOptions = empty_object_if_blank(&request_json)?;
     with_jmap_session(session_id, |session| async move {
         let client = session.lock().await;
-        let result = client
-            .email_query(jmap_email_filter(&request), jmap_email_sort(&request))
+        let result = jmap_email_query(&client, &request, &options)
+            .send_query_email()
             .await
             .map_err(map_jmap_error)?;
         Ok(query_to_model(&result))
@@ -319,10 +324,19 @@ pub async fn jmap_import_email(
         let email = session
             .lock()
             .await
-            .email_import(raw, request.mailbox_ids, keywords, request.received_at)
+            .email_import(
+                raw,
+                request.mailbox_ids.clone(),
+                keywords.clone(),
+                request.received_at,
+            )
             .await
             .map_err(map_jmap_error)?;
-        Ok(email_to_model(&email))
+        let mut model = email_to_model(&email);
+        fill_if_empty(&mut model.mailbox_ids, request.mailbox_ids);
+        fill_if_empty(&mut model.keywords, keywords.unwrap_or_default());
+        model.received_at = model.received_at.or(request.received_at);
+        Ok(model)
     })
     .await
 }
@@ -342,7 +356,11 @@ pub async fn jmap_set_email_keyword(
             .email_set_keyword(&email_id, &keyword, enabled)
             .await
             .map_err(map_jmap_error)?;
-        Ok(updated.as_ref().map(email_to_model))
+        Ok(updated.as_ref().map(|email| {
+            let mut model = email_to_model(email);
+            fill_if_empty(&mut model.id, email_id);
+            model
+        }))
     })
     .await
 }
@@ -359,10 +377,15 @@ pub async fn jmap_set_email_keywords(
         let updated = session
             .lock()
             .await
-            .email_set_keywords(&email_id, request.keywords)
+            .email_set_keywords(&email_id, request.keywords.clone())
             .await
             .map_err(map_jmap_error)?;
-        Ok(updated.as_ref().map(email_to_model))
+        Ok(updated.as_ref().map(|email| {
+            let mut model = email_to_model(email);
+            fill_if_empty(&mut model.id, email_id);
+            fill_if_empty(&mut model.keywords, request.keywords);
+            model
+        }))
     })
     .await
 }
@@ -384,10 +407,15 @@ pub async fn jmap_set_email_mailboxes(
         let updated = session
             .lock()
             .await
-            .email_set_mailboxes(&email_id, request.mailbox_ids)
+            .email_set_mailboxes(&email_id, request.mailbox_ids.clone())
             .await
             .map_err(map_jmap_error)?;
-        Ok(updated.as_ref().map(email_to_model))
+        Ok(updated.as_ref().map(|email| {
+            let mut model = email_to_model(email);
+            fill_if_empty(&mut model.id, email_id);
+            fill_if_empty(&mut model.mailbox_ids, request.mailbox_ids);
+            model
+        }))
     })
     .await
 }
@@ -433,7 +461,14 @@ fn validate_jmap_config(config: &JmapConfig) -> Result<(), MailJniError> {
             })?;
             validate_non_empty("username", username)?;
         }
-        Credential::OAuth { access_token } => validate_non_empty("accessToken", access_token)?,
+        Credential::OAuth { access_token } => {
+            validate_non_empty("accessToken", access_token)?;
+            if reqwest::header::HeaderValue::from_str(access_token).is_err() {
+                return Err(MailJniError::InvalidRequest(
+                    "accessToken must not contain control or non-ASCII characters".to_string(),
+                ));
+            }
+        }
     }
     if config.timeout_ms == 0 {
         return Err(MailJniError::InvalidRequest(
@@ -480,6 +515,20 @@ async fn validate_jmap_runtime_policy(
     Ok(())
 }
 
+/// Applies the runtime network policy to hosts named by the session resource.
+///
+/// The DNS resolver enforces the policy for host names only, so IP literals
+/// would otherwise go unchecked.
+async fn validate_jmap_endpoint_hosts(
+    hosts: &[String],
+    runtime: &RuntimeConfig,
+) -> Result<(), MailJniError> {
+    for host in hosts {
+        validate_runtime_host_target(host, "JMAP session endpoint host", runtime).await?;
+    }
+    Ok(())
+}
+
 fn ensure_jmap_import_size(raw_base64: &str, config: &RuntimeConfig) -> Result<(), MailJniError> {
     let Some(max_message_bytes) = config.effective_max_message_bytes() else {
         return Ok(());
@@ -513,6 +562,15 @@ fn decoded_base64_len(value: &str) -> Result<usize, MailJniError> {
 #[allow(clippy::needless_pass_by_value)] // Used directly as a Result::map_err callback.
 fn map_jmap_error(error: jmap_client::Error) -> MailJniError {
     let message = error.to_string();
+    // Callers refresh OAuth tokens on `Auth`, so an HTTP 401 must be distinct.
+    let unauthorized = match &error {
+        jmap_client::Error::Problem(problem) => problem.status == Some(401),
+        jmap_client::Error::Server(status) => status.starts_with("401 "),
+        _ => false,
+    };
+    if unauthorized {
+        return MailJniError::Auth(message);
+    }
     match error {
         jmap_client::Error::Transport(_) => MailJniError::Network(message),
         jmap_client::Error::Parse(_) | jmap_client::Error::Internal(_) => {
@@ -613,8 +671,34 @@ fn jmap_email_filter(request: &JmapEmailQueryRequest) -> Option<JmapFilter<email
     and_filter(filters)
 }
 
+fn jmap_email_query<'a>(
+    client: &'a Client,
+    request: &JmapEmailQueryRequest,
+    options: &JmapEmailQueryOptions,
+) -> jmap_client::core::request::Request<'a> {
+    let mut call = client.build();
+    let query = call.query_email();
+    if let Some(filter) = jmap_email_filter(request) {
+        query.filter(filter);
+    }
+    if let Some(sort) = jmap_email_sort(request, options.descending) {
+        query.sort(sort);
+    }
+    if let Some(position) = options.position {
+        query.position(position);
+    }
+    if let Some(limit) = options.limit {
+        query.limit(limit);
+    }
+    if options.calculate_total {
+        query.calculate_total(true);
+    }
+    call
+}
+
 fn jmap_email_sort(
     request: &JmapEmailQueryRequest,
+    descending: bool,
 ) -> Option<Vec<jmap_client::core::query::Comparator<email::query::Comparator>>> {
     if request.sort.is_empty() {
         return None;
@@ -631,6 +715,7 @@ fn jmap_email_sort(
                 JmapEmailSort::Subject => email::query::Comparator::subject(),
                 JmapEmailSort::Size => email::query::Comparator::size(),
             })
+            .map(|comparator| comparator.is_ascending(!descending))
             .collect(),
     )
 }
@@ -716,6 +801,27 @@ fn mailbox_to_model(mailbox: &Mailbox) -> JmapMailbox {
             may_delete: rights.may_delete(),
             may_submit: rights.may_submit(),
         }),
+    }
+}
+
+/// Completes a created mailbox with the properties the client sent, which the
+/// server does not echo (RFC 8620 section 5.3).
+fn created_mailbox_to_model(
+    mailbox: &Mailbox,
+    request: JmapMailboxCreateRequest,
+    role: Role,
+) -> JmapMailbox {
+    let mut model = mailbox_to_model(mailbox);
+    model.name.get_or_insert(request.name);
+    model.parent_id = model.parent_id.or(request.parent_id);
+    model.role = model.role.or_else(|| role_to_string(role));
+    model
+}
+
+/// Sets `target` when the server left it out of a partial object.
+fn fill_if_empty<T: Default + PartialEq>(target: &mut T, value: T) {
+    if *target == T::default() {
+        *target = value;
     }
 }
 

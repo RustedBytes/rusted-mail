@@ -39,7 +39,9 @@ stores, and `MailManager`.
 resolution for reqwest-backed HTTP calls (provider autoconfig, WKD/revocation
 checks, Turso Cloud requests), Hickory-backed provider SRV/host probing, and
 runtime mail-host policy checks. Reqwest-backed HTTP clients reject DNS answers
-that contain restricted private/local addresses by default. IMAP and SMTP
+that contain restricted private/local addresses by default. This includes the
+shared range `100.64.0.0/10` (carrier-grade NAT, Tailscale) and IPv4 addresses
+embedded in IPv4-mapped or NAT64 IPv6 addresses. IMAP and SMTP
 connects use the vetted resolved socket addresses directly while preserving the
 original host for TLS SNI/certificate verification. JMAP session, API, blob,
 and event-source HTTP clients use the same runtime filtering resolver through

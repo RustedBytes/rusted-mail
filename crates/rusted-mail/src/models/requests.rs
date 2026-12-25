@@ -128,6 +128,8 @@ pub struct AttachmentChunkRequest {
     pub offset: usize,
     #[serde(default = "default_attachment_chunk_length")]
     pub length: usize,
+    #[serde(default)]
+    pub crypto_decryption: Option<CryptoDecryptionOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

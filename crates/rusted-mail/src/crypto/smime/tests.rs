@@ -12,6 +12,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+fn verify_status(raw: &[u8], verification: &CryptoVerificationOptions) -> MessageCryptoStatus {
+    verify_raw(raw, verification).status
+}
+
 fn raw_message() -> Vec<u8> {
     b"From: sender@example.com\r\nTo: recipient@example.com\r\nSubject: S/MIME\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n".to_vec()
 }

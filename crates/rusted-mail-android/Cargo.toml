@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 description = "Android native library packaging for rusted-mail JNI bindings"
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/rusted-mail-android"
 readme = "README.md"
 license.workspace = true

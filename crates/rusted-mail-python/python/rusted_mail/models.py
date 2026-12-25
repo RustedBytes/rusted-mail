@@ -359,6 +359,10 @@ class JmapEmailQuery:
     min_size: int | None = None
     max_size: int | None = None
     sort: tuple[JmapEmailSort, ...] = ()
+    descending: bool = False
+    position: int | None = None
+    limit: int | None = None
+    calculate_total: bool = False
 
     def _as_native(self) -> Any:
         return _native_value(

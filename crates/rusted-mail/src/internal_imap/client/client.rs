@@ -12,12 +12,14 @@
 //!
 //! ## Cancellation
 //!
-//! If a caller drops the returned future before the tagged response arrives,
-//! the `oneshot::Sender` becomes useless but no resource leak occurs — the
-//! pending entry is removed on the next match attempt.
+//! If a caller drops a command before its tagged response arrives (or gives
+//! up on a timeout), the connection is marked unusable: the late response
+//! data could otherwise be attributed to the next command. Later commands
+//! fail with [`ClientError::ConnectionClosed`] so callers reconnect.
 
-use async_compression::tokio::bufread::ZlibDecoder as ZlibReadDecoder;
-use async_compression::tokio::write::ZlibEncoder as ZlibWriteEncoder;
+// RFC 4978 compresses with raw DEFLATE (RFC 1951), without a zlib header.
+use async_compression::tokio::bufread::DeflateDecoder as DeflateReadDecoder;
+use async_compression::tokio::write::DeflateEncoder as DeflateWriteEncoder;
 use bytes::BytesMut;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -26,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Chain};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use crate::internal_imap::client::error::ClientError;
 use imap_core::ast::{Response, Status};
@@ -33,10 +36,10 @@ use imap_core::parser::{MAX_LITERAL_SIZE, parse_response};
 
 /// Reply channel for tagged-response delivery.
 type TaggedReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
-type PendingCommands = Arc<Mutex<HashMap<String, TaggedReply>>>;
+type PendingCommands = Arc<Mutex<HashMap<String, PendingCommand>>>;
 type BoxedReader = Box<dyn AsyncRead + Send + Unpin>;
 type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
-type CompressedReader = ZlibReadDecoder<BufReader<Chain<Cursor<Vec<u8>>, BoxedReader>>>;
+type CompressedReader = DeflateReadDecoder<BufReader<Chain<Cursor<Vec<u8>>, BoxedReader>>>;
 
 /// Capacity (number of buffered messages) of the untagged-event broadcast
 /// channel. Slow consumers experience [`broadcast::error::RecvError::Lagged`]
@@ -52,6 +55,135 @@ const EVENT_CHANNEL_CAP: usize = 1024;
 /// protocol overhead.
 const MAX_FRAME_SIZE: usize = MAX_LITERAL_SIZE + 64 * 1024;
 
+/// Ceiling on the untagged response bytes collected for one command.
+const MAX_COLLECTED_SIZE: usize = 4 * MAX_FRAME_SIZE;
+
+/// Deadline for a server to answer an IDLE, AUTHENTICATE or literal prompt.
+pub(crate) const CONTINUATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A command awaiting its tagged response.
+struct PendingCommand {
+    reply: TaggedReply,
+    untagged: Option<UntaggedCollector>,
+}
+
+/// Collects the untagged responses that arrive while a command is running.
+/// Unlike the broadcast channel this never drops frames.
+struct UntaggedCollector {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    bytes: usize,
+}
+
+/// Shared flag recording that a connection can no longer be used.
+#[derive(Clone, Default)]
+struct ConnectionHealth(Arc<AtomicBool>);
+
+impl ConnectionHealth {
+    fn mark_broken(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_broken(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// What a server answered while a continuation request was awaited.
+pub(crate) enum Progress {
+    /// The server sent `+ ...`.
+    Continuation,
+    /// The command completed without (another) continuation request.
+    Completed(Result<Vec<u8>, ClientError>),
+}
+
+/// The outstanding tagged response of a sent command. Dropping it before the
+/// response arrived marks the connection as unusable.
+pub struct PendingReply {
+    rx: oneshot::Receiver<Result<Vec<u8>, ClientError>>,
+    health: ConnectionHealth,
+    settled: bool,
+}
+
+impl PendingReply {
+    /// Await the tagged response for at most `timeout`.
+    pub async fn wait(&mut self, timeout: Duration) -> Result<Vec<u8>, ClientError> {
+        tokio::time::timeout(timeout, self.recv())
+            .await
+            .unwrap_or(Err(ClientError::Timeout))
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, ClientError> {
+        if self.settled {
+            return Err(ClientError::ConnectionClosed);
+        }
+        let result = (&mut self.rx).await;
+        self.settled = true;
+        result.unwrap_or(Err(ClientError::ConnectionClosed))
+    }
+
+    /// Allow this reply to be dropped without giving up on the connection.
+    pub(crate) fn abandon(&mut self) {
+        self.settled = true;
+    }
+
+    /// Wait for a continuation request or for the command to complete,
+    /// whichever comes first. Other untagged frames are skipped.
+    pub(crate) async fn progress(
+        &mut self,
+        events: &mut broadcast::Receiver<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Progress, ClientError> {
+        let next = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = events.recv() => match event {
+                        Ok(frame) if frame.starts_with(b"+") => return Ok(Progress::Continuation),
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(ClientError::ConnectionClosed);
+                        }
+                        // The continuation may have been missed; do not guess.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            return Err(ClientError::CommandFailed(
+                                "broadcast lagged; continuation may have been missed".into(),
+                            ));
+                        }
+                    },
+                    reply = self.recv() => return Ok(Progress::Completed(reply)),
+                }
+            }
+        };
+        tokio::time::timeout(timeout, next)
+            .await
+            .unwrap_or(Err(ClientError::Timeout))
+    }
+
+    /// Wait for a `+ ...` continuation request. A tagged response instead
+    /// means the server rejected the command (RFC 3501 §2.2.1).
+    pub(crate) async fn wait_for_continuation(
+        &mut self,
+        events: &mut broadcast::Receiver<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        match self.progress(events, timeout).await? {
+            Progress::Continuation => Ok(()),
+            Progress::Completed(Err(error)) => Err(error),
+            Progress::Completed(Ok(_)) => Err(ClientError::CommandFailed(
+                "server completed the command without requesting its data".into(),
+            )),
+        }
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.health.mark_broken();
+        }
+    }
+}
+
 /// Items written by [`write_loop`].
 enum WriteRequest {
     /// A tagged command. The dispatcher registers `tag` → `reply_tx`
@@ -60,7 +192,7 @@ enum WriteRequest {
     Command {
         bytes: Vec<u8>,
         tag: String,
-        reply_tx: TaggedReply,
+        pending: PendingCommand,
         starts_deflate: bool,
     },
     /// A raw byte sequence. Used for IDLE's `DONE` and continuation
@@ -73,6 +205,8 @@ pub struct RawClient {
     write_tx: mpsc::Sender<WriteRequest>,
     event_tx: broadcast::Sender<Vec<u8>>,
     compression: CompressionControl,
+    health: ConnectionHealth,
+    read_task: AbortHandle,
     tag_counter: u64,
     /// Default per-command deadline applied by [`RawClient::execute_command`].
     pub default_timeout: Duration,
@@ -91,25 +225,31 @@ impl RawClient {
 
         let pending_commands = Arc::new(Mutex::new(HashMap::new()));
         let compression = CompressionControl::default();
+        let health = ConnectionHealth::default();
 
-        tokio::spawn(read_loop(
+        let read_task = tokio::spawn(read_loop(
             ReadStream::plain(read_half),
             Arc::clone(&pending_commands),
             event_tx.clone(),
             compression.clone(),
+            health.clone(),
             MAX_FRAME_SIZE,
-        ));
+        ))
+        .abort_handle();
         tokio::spawn(write_loop(
             WriteStream::plain(write_half),
             write_rx,
             Arc::clone(&pending_commands),
             compression.clone(),
+            health.clone(),
         ));
 
         Self {
             write_tx,
             event_tx,
             compression,
+            health,
+            read_task,
             tag_counter: 1,
             default_timeout: Duration::from_secs(30),
         }
@@ -120,6 +260,12 @@ impl RawClient {
     /// observe `Lagged` once they fall behind the channel capacity.
     pub fn events(&self) -> broadcast::Receiver<Vec<u8>> {
         self.event_tx.subscribe()
+    }
+
+    /// True once the connection failed or a command was abandoned midway, so
+    /// that no further command can be issued on it.
+    pub fn is_broken(&self) -> bool {
+        self.health.is_broken()
     }
 
     /// Allocate a fresh tag. Tags are formatted `A<counter>` and are
@@ -147,12 +293,49 @@ impl RawClient {
         cmd: &str,
         timeout: Duration,
     ) -> Result<Vec<u8>, ClientError> {
-        let (_tag, rx) = self.send_command_async(cmd).await?;
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(ClientError::ConnectionClosed),
-            Err(_) => Err(ClientError::Timeout),
+        let (_tag, mut reply) = self.send_command_async(cmd).await?;
+        reply.wait(timeout).await
+    }
+
+    /// Run a command and return its tagged frame plus every untagged frame
+    /// received while it was running.
+    pub async fn execute_collecting(
+        &mut self,
+        cmd: &str,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), ClientError> {
+        self.execute_segments_collecting(&[cmd]).await
+    }
+
+    /// Like [`execute_collecting`](Self::execute_collecting) for a command
+    /// containing synchronizing literals: every segment but the last ends in
+    /// `{n}`, and the next one is sent once the server asks for it.
+    pub async fn execute_segments_collecting<S: AsRef<str>>(
+        &mut self,
+        segments: &[S],
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), ClientError> {
+        let Some((first, literals)) = segments.split_first() else {
+            return Err(ClientError::CommandFailed("empty command".into()));
+        };
+        let (tx, mut untagged) = mpsc::unbounded_channel();
+        let mut events = self.events();
+        let collector = UntaggedCollector { tx, bytes: 0 };
+        let (_tag, mut reply) = self
+            .send_command_async_inner(first.as_ref(), false, Some(collector))
+            .await?;
+        for literal in literals {
+            reply
+                .wait_for_continuation(&mut events, CONTINUATION_TIMEOUT)
+                .await?;
+            self.send_raw(format!("{}\r\n", literal.as_ref()).into_bytes())
+                .await?;
         }
+        drop(events);
+        let tagged = reply.wait(self.default_timeout).await?;
+        let mut frames = Vec::new();
+        while let Ok(frame) = untagged.try_recv() {
+            frames.push(frame);
+        }
+        Ok((tagged, frames))
     }
 
     /// Send a command and return a receiver for its tagged response without
@@ -161,15 +344,19 @@ impl RawClient {
     pub async fn send_command_async(
         &mut self,
         cmd: &str,
-    ) -> Result<(String, oneshot::Receiver<Result<Vec<u8>, ClientError>>), ClientError> {
-        self.send_command_async_inner(cmd, false).await
+    ) -> Result<(String, PendingReply), ClientError> {
+        self.send_command_async_inner(cmd, false, None).await
     }
 
     async fn send_command_async_inner(
         &mut self,
         cmd: &str,
         starts_deflate: bool,
-    ) -> Result<(String, oneshot::Receiver<Result<Vec<u8>, ClientError>>), ClientError> {
+        untagged: Option<UntaggedCollector>,
+    ) -> Result<(String, PendingReply), ClientError> {
+        if self.is_broken() {
+            return Err(ClientError::ConnectionClosed);
+        }
         let tag = self.next_tag();
         let bytes = format!("{tag} {cmd}\r\n").into_bytes();
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -177,32 +364,36 @@ impl RawClient {
             .send(WriteRequest::Command {
                 bytes,
                 tag: tag.clone(),
-                reply_tx,
+                pending: PendingCommand {
+                    reply: reply_tx,
+                    untagged,
+                },
                 starts_deflate,
             })
             .await
             .map_err(|_| ClientError::ConnectionClosed)?;
-        Ok((tag, reply_rx))
+        let reply = PendingReply {
+            rx: reply_rx,
+            health: self.health.clone(),
+            settled: false,
+        };
+        Ok((tag, reply))
     }
 
     /// Negotiate RFC 4978 `COMPRESS DEFLATE` and switch this connection to
-    /// zlib-wrapped DEFLATE after the tagged `OK`.
+    /// raw DEFLATE after the tagged `OK`.
     pub async fn compress_deflate(&mut self) -> Result<Vec<u8>, ClientError> {
         if self.compression.is_active() {
             return Ok(Vec::new());
         }
-        let (_tag, rx) = self
-            .send_command_async_inner("COMPRESS DEFLATE", true)
+        let (_tag, mut reply) = self
+            .send_command_async_inner("COMPRESS DEFLATE", true, None)
             .await?;
-        match tokio::time::timeout(self.default_timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(ClientError::ConnectionClosed),
-            Err(_) => Err(ClientError::Timeout),
-        }
+        reply.wait(self.default_timeout).await
     }
 
     /// Returns true once this connection has successfully switched to
-    /// zlib-wrapped DEFLATE compression.
+    /// raw DEFLATE compression.
     pub fn is_deflate_compressed(&self) -> bool {
         self.compression.is_active()
     }
@@ -226,6 +417,14 @@ impl RawClient {
     }
 }
 
+impl Drop for RawClient {
+    fn drop(&mut self) {
+        // The read half would otherwise keep the socket open until the
+        // server closes it.
+        self.read_task.abort();
+    }
+}
+
 /// Cloneable write-only handle to a [`RawClient`]. Used to send raw bytes
 /// (e.g. IDLE `DONE`, AUTHENTICATE continuation payloads) from background
 /// tasks that don't own the session.
@@ -241,6 +440,11 @@ impl WriterHandle {
             .send(WriteRequest::Raw { bytes })
             .await
             .map_err(|_| ClientError::ConnectionClosed)
+    }
+
+    /// Queue raw bytes without waiting. Returns false if that is impossible.
+    pub(crate) fn try_send_raw(&self, bytes: Vec<u8>) -> bool {
+        self.write_tx.try_send(WriteRequest::Raw { bytes }).is_ok()
     }
 }
 
@@ -300,7 +504,7 @@ impl ReadStream {
             return;
         };
         let prefixed = Cursor::new(prefetched).chain(reader);
-        *self = Self::Compressed(ZlibReadDecoder::new(BufReader::new(prefixed)));
+        *self = Self::Compressed(DeflateReadDecoder::new(BufReader::new(prefixed)));
     }
 
     async fn read_buf(&mut self, buffer: &mut BytesMut) -> std::io::Result<usize> {
@@ -314,7 +518,7 @@ impl ReadStream {
 
 enum WriteStream {
     Plain(BoxedWriter),
-    Compressed(ZlibWriteEncoder<BoxedWriter>),
+    Compressed(DeflateWriteEncoder<BoxedWriter>),
     Closed,
 }
 
@@ -334,7 +538,7 @@ impl WriteStream {
         let Self::Plain(writer) = std::mem::replace(self, Self::Closed) else {
             return;
         };
-        *self = Self::Compressed(ZlibWriteEncoder::new(writer));
+        *self = Self::Compressed(DeflateWriteEncoder::new(writer));
     }
 
     async fn write_all_and_flush(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -360,16 +564,17 @@ async fn write_loop(
     mut rx: mpsc::Receiver<WriteRequest>,
     pending_commands: PendingCommands,
     compression: CompressionControl,
+    health: ConnectionHealth,
 ) {
     while let Some(req) = rx.recv().await {
         if compression.is_active() && !write_half.is_compressed() {
             write_half.enable_deflate();
         }
-        match req {
+        let bytes = match req {
             WriteRequest::Command {
                 bytes,
                 tag,
-                reply_tx,
+                pending,
                 starts_deflate,
             } => {
                 // Register the pending entry BEFORE writing so the read
@@ -377,16 +582,17 @@ async fn write_loop(
                 if starts_deflate {
                     compression.mark_pending(tag.clone()).await;
                 }
-                pending_commands.lock().await.insert(tag, reply_tx);
-                if write_half.write_all_and_flush(&bytes).await.is_err() {
-                    break;
-                }
+                pending_commands.lock().await.insert(tag, pending);
+                bytes
             }
-            WriteRequest::Raw { bytes } => {
-                if write_half.write_all_and_flush(&bytes).await.is_err() {
-                    break;
-                }
-            }
+            WriteRequest::Raw { bytes } => bytes,
+        };
+        // Checked after registering the command: the read loop marks the
+        // connection before draining, so no waiter can be left behind.
+        if health.is_broken() || write_half.write_all_and_flush(&bytes).await.is_err() {
+            health.mark_broken();
+            fail_all_pending(&pending_commands, || ClientError::ConnectionClosed).await;
+            break;
         }
     }
 }
@@ -396,8 +602,8 @@ async fn write_loop(
 /// `Clone` (it wraps `std::io::Error`).
 async fn fail_all_pending(pending: &PendingCommands, make_err: impl Fn() -> ClientError) {
     let mut map = pending.lock().await;
-    for (_, tx) in map.drain() {
-        let _ = tx.send(Err(make_err()));
+    for (_, pending) in map.drain() {
+        let _ = pending.reply.send(Err(make_err()));
     }
 }
 
@@ -406,82 +612,132 @@ async fn read_loop(
     pending_commands: PendingCommands,
     event_tx: broadcast::Sender<Vec<u8>>,
     compression: CompressionControl,
+    health: ConnectionHealth,
     max_frame_size: usize,
 ) {
     let mut buffer = BytesMut::with_capacity(8192);
 
-    loop {
+    'connection: loop {
         match read_half.read_buf(&mut buffer).await {
-            Ok(0) => {
-                // EOF: notify any pending commands that we're closing.
+            Ok(0) | Err(_) => {
+                health.mark_broken();
                 fail_all_pending(&pending_commands, || ClientError::ConnectionClosed).await;
                 break;
             }
             Ok(_) => {
-                while !buffer.is_empty() {
-                    // Extract owned routing info from the parse so we can
-                    // mutate the buffer afterwards.
-                    let routing = match parse_response(&buffer) {
-                        Ok((remaining, response)) => {
-                            let consumed = buffer.len() - remaining.len();
-                            let routing = match &response {
-                                Response::Status(s) => s
-                                    .tag
-                                    .map(|tag| (tag.to_string(), s.status, s.text.to_string())),
-                                _ => None,
-                            };
-                            (consumed, routing)
+                // Split complete frames off first and parse them afterwards:
+                // the parser cannot tell a truncated response from a
+                // malformed one.
+                loop {
+                    let consumed = match next_frame_len(&buffer) {
+                        // Refuse to buffer an incomplete frame past the
+                        // ceiling so a frame that never terminates cannot
+                        // exhaust memory.
+                        Ok(None) if buffer.len() <= max_frame_size => break,
+                        Ok(None) | Err(_) => {
+                            health.mark_broken();
+                            fail_all_pending(&pending_commands, || ClientError::FrameTooLarge {
+                                max: max_frame_size,
+                            })
+                            .await;
+                            break 'connection;
                         }
-                        Err(imap_core::error::ParseError::Incomplete) => break,
-                        Err(_) => {
-                            // Unknown extension data can be syntactically
-                            // unsupported by the parser while still being a
-                            // complete IMAP line. Broadcast that raw line so
-                            // higher layers can handle extension-specific
-                            // payloads such as RFC 7162 FETCH MODSEQ.
-                            let Some(consumed) = find_crlf_frame_len(&buffer) else {
-                                buffer.clear();
-                                break;
-                            };
-                            let frame = buffer.split_to(consumed).to_vec();
-                            dispatch_frame(None, frame, &pending_commands, &event_tx).await;
-                            continue;
-                        }
+                        Ok(Some(consumed)) => consumed,
                     };
-                    let (consumed, routing) = routing;
                     let frame = buffer.split_to(consumed).to_vec();
+                    let routing = tagged_status(&frame);
                     if compression.handle_tagged_status(&routing).await {
                         let prefetched = buffer.split().to_vec();
                         read_half.enable_deflate(prefetched);
                     }
-                    dispatch_frame(routing, frame, &pending_commands, &event_tx).await;
+                    dispatch_frame(routing, frame, &pending_commands, &event_tx, &health).await;
                 }
-
-                // Complete frames have been split off; any residue is a single
-                // still-incomplete frame. Refuse to buffer it past the ceiling
-                // so a server streaming a never-terminating frame cannot
-                // exhaust memory.
-                if buffer.len() > max_frame_size {
-                    fail_all_pending(&pending_commands, || ClientError::FrameTooLarge {
-                        max: max_frame_size,
-                    })
-                    .await;
-                    break;
-                }
-            }
-            Err(_) => {
-                fail_all_pending(&pending_commands, || ClientError::ConnectionClosed).await;
-                break;
             }
         }
     }
 }
 
-fn find_crlf_frame_len(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(2)
-        .position(|window| window == b"\r\n")
-        .map(|index| index + 2)
+/// Length of the complete response at the start of `buffer`, or `None` if
+/// more bytes are needed. Literals are skipped by their declared octet count
+/// (RFC 3501 §4.3), so their content is never mistaken for a response.
+pub(crate) fn next_frame_len(buffer: &[u8]) -> Result<Option<usize>, ClientError> {
+    let mut start = 0;
+    loop {
+        let Some(line_len) = buffer
+            .get(start..)
+            .and_then(|rest| rest.windows(2).position(|window| window == b"\r\n"))
+        else {
+            return Ok(None);
+        };
+        let line = &buffer[start..start + line_len];
+        let next = start + line_len + 2;
+        // Status and continuation text is free-form and has no literals.
+        if start == 0 && !is_untagged_data(line) {
+            return Ok(Some(next));
+        }
+        match literal_suffix(line)? {
+            Some(octets) => start = next + octets,
+            None => return Ok(Some(next)),
+        }
+    }
+}
+
+fn is_untagged_data(line: &[u8]) -> bool {
+    line.strip_prefix(b"* ").is_some_and(|rest| {
+        let word = rest.split(|byte| *byte == b' ').next().unwrap_or_default();
+        status_keyword(word).is_none()
+    })
+}
+
+/// Octet count of a `{n}` literal marker at the end of `line`.
+fn literal_suffix(line: &[u8]) -> Result<Option<usize>, ClientError> {
+    let Some(digits) = line
+        .strip_suffix(b"}")
+        .and_then(|rest| Some(&rest[rest.iter().rposition(|byte| *byte == b'{')? + 1..]))
+        .filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+    else {
+        return Ok(None);
+    };
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .filter(|octets| *octets <= MAX_LITERAL_SIZE)
+        .map(Some)
+        .ok_or(ClientError::FrameTooLarge {
+            max: MAX_LITERAL_SIZE,
+        })
+}
+
+fn status_keyword(word: &[u8]) -> Option<Status> {
+    [
+        ("OK", Status::Ok),
+        ("NO", Status::No),
+        ("BAD", Status::Bad),
+        ("BYE", Status::Bye),
+        ("PREAUTH", Status::PreAuth),
+    ]
+    .into_iter()
+    .find_map(|(name, status)| word.eq_ignore_ascii_case(name.as_bytes()).then_some(status))
+}
+
+/// Tag, status and text of a tagged status response.
+fn tagged_status(frame: &[u8]) -> Option<(String, Status, String)> {
+    if matches!(frame.first(), None | Some(b'*' | b'+')) {
+        return None;
+    }
+    if let Ok((_, Response::Status(status))) = parse_response(frame) {
+        return Some((
+            status.tag?.to_string(),
+            status.status,
+            status.text.to_string(),
+        ));
+    }
+    // Text the parser rejects (e.g. not UTF-8) must still complete the command.
+    let line = String::from_utf8_lossy(frame);
+    let (tag, rest) = line.trim_end().split_once(' ')?;
+    let (word, text) = rest.split_once(' ').unwrap_or((rest, ""));
+    let status = status_keyword(word.as_bytes())?;
+    Some((tag.to_string(), status, text.to_string()))
 }
 
 /// Route a parsed frame to either a pending tagged-command future or the
@@ -492,10 +748,11 @@ async fn dispatch_frame(
     frame: Vec<u8>,
     pending_commands: &PendingCommands,
     event_tx: &broadcast::Sender<Vec<u8>>,
+    health: &ConnectionHealth,
 ) {
     if let Some((tag, status, text)) = routing {
         let mut map = pending_commands.lock().await;
-        if let Some(tx) = map.remove(&tag) {
+        if let Some(pending) = map.remove(&tag) {
             let result = match status {
                 Status::Ok => Ok(frame),
                 Status::No | Status::Bad => Err(ClientError::CommandFailed(text)),
@@ -504,12 +761,42 @@ async fn dispatch_frame(
                 // somehow appears tagged we surface the raw text.
                 Status::PreAuth => Err(ClientError::CommandFailed(text)),
             };
-            let _ = tx.send(result);
+            let _ = pending.reply.send(result);
             return;
         }
+    } else if !frame.starts_with(b"+") {
+        collect_untagged(&frame, pending_commands, health).await;
     }
     // Untagged or no matching pending entry — broadcast.
-    let _ = event_tx.send(frame);
+    if event_tx.receiver_count() > 0 {
+        let _ = event_tx.send(frame);
+    }
+}
+
+/// Hand an untagged frame to every running command that collects them.
+async fn collect_untagged(
+    frame: &[u8],
+    pending_commands: &PendingCommands,
+    health: &ConnectionHealth,
+) {
+    let mut map = pending_commands.lock().await;
+    let mut overflowed = false;
+    for collector in map.values_mut().filter_map(|entry| entry.untagged.as_mut()) {
+        collector.bytes = collector.bytes.saturating_add(frame.len());
+        if collector.bytes > MAX_COLLECTED_SIZE {
+            overflowed = true;
+        } else {
+            let _ = collector.tx.send(frame.to_vec());
+        }
+    }
+    drop(map);
+    if overflowed {
+        health.mark_broken();
+        fail_all_pending(pending_commands, || ClientError::FrameTooLarge {
+            max: MAX_COLLECTED_SIZE,
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -534,8 +821,8 @@ mod tests {
         }
     }
 
-    async fn zlib_bytes(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder = ZlibWriteEncoder::new(Vec::new());
+    async fn deflate_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = DeflateWriteEncoder::new(Vec::new());
         encoder.write_all(bytes).await.unwrap();
         encoder.shutdown().await.unwrap();
         encoder.into_inner()
@@ -750,12 +1037,12 @@ mod tests {
             .unwrap();
 
         let (server_read, server_write) = tokio::io::split(server_io);
-        let mut compressed_read = ZlibReadDecoder::new(BufReader::new(server_read));
+        let mut compressed_read = DeflateReadDecoder::new(BufReader::new(server_read));
         let noop = String::from_utf8(read_line(&mut compressed_read).await).unwrap();
         assert!(noop.contains("NOOP"));
         let noop_tag = noop.split_whitespace().next().unwrap().to_string();
 
-        let mut compressed_write = ZlibWriteEncoder::new(server_write);
+        let mut compressed_write = DeflateWriteEncoder::new(server_write);
         compressed_write
             .write_all(format!("{noop_tag} OK NOOP completed\r\n").as_bytes())
             .await
@@ -783,7 +1070,7 @@ mod tests {
         let command = String::from_utf8(read_line(&mut server_io).await).unwrap();
         let tag = command.split_whitespace().next().unwrap();
         let mut response = format!("{tag} OK DEFLATE active\r\n").into_bytes();
-        response.extend_from_slice(&zlib_bytes(b"* 1 EXISTS\r\n").await);
+        response.extend_from_slice(&deflate_bytes(b"* 1 EXISTS\r\n").await);
         server_io.write_all(&response).await.unwrap();
 
         let event = client_task.await.unwrap().unwrap();
@@ -833,7 +1120,13 @@ mod tests {
         let (event_tx, _event_rx) = broadcast::channel(EVENT_CHANNEL_CAP);
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        pending.lock().await.insert("A0001".to_string(), reply_tx);
+        pending.lock().await.insert(
+            "A0001".to_string(),
+            PendingCommand {
+                reply: reply_tx,
+                untagged: None,
+            },
+        );
 
         let max_frame_size = 64;
         let loop_task = tokio::spawn(read_loop(
@@ -841,6 +1134,7 @@ mod tests {
             Arc::clone(&pending),
             event_tx,
             CompressionControl::default(),
+            ConnectionHealth::default(),
             max_frame_size,
         ));
 
@@ -859,5 +1153,122 @@ mod tests {
         );
         // The loop must terminate rather than spin on the oversized buffer.
         loop_task.await.unwrap();
+    }
+
+    /// Every split position must yield the same frames, and literal content
+    /// must never be interpreted as a response.
+    #[tokio::test]
+    async fn test_framing_is_independent_of_read_boundaries() {
+        let fetch = b"* 5 FETCH (UID 9 FLAGS (\\Seen) MODSEQ (12) BODY[] {19}\r\nA0001 OK forged\r\n\r\n RFC822.SIZE 19)\r\n";
+        let search = b"* SEARCH 2 5 (MODSEQ 917162500)\r\n";
+        let mut wire = fetch.to_vec();
+        wire.extend_from_slice(search);
+        wire.extend_from_slice("A0001 OK terminé\r\n".as_bytes());
+
+        for split in 1..wire.len() {
+            let (client_io, mut server_io) = duplex(4096);
+            let mut client = RawClient::new(client_io);
+            let server = async {
+                read_line(&mut server_io).await;
+                server_io.write_all(&wire[..split]).await.unwrap();
+                // Let the client consume the first part on its own.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                server_io.write_all(&wire[split..]).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(client.execute_collecting("NOOP"), server);
+            let (tagged, frames) = result.unwrap();
+            assert_eq!(tagged, "A0001 OK terminé\r\n".as_bytes(), "split {split}");
+            assert_eq!(frames, [fetch.to_vec(), search.to_vec()], "split {split}");
+        }
+    }
+
+    #[test]
+    fn test_next_frame_len_handles_literals_and_status_text() {
+        assert_eq!(next_frame_len(b"* LIST () NIL {3}\r\na").unwrap(), None);
+        assert_eq!(
+            next_frame_len(b"* LIST () NIL {3}\r\na\r\n\r\n* X").unwrap(),
+            Some(24)
+        );
+        assert_eq!(next_frame_len(b"* OK see {9}\r\n").unwrap(), Some(14));
+        assert_eq!(next_frame_len(b"A1 NO see {9}\r\n").unwrap(), Some(15));
+        assert!(matches!(
+            next_frame_len(b"* 1 FETCH (BODY[] {99999999999999999999999}\r\n"),
+            Err(ClientError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_non_utf8_tagged_text_completes_command() {
+        let (client_io, mut server_io) = duplex(1024);
+        let mut client = RawClient::new(client_io);
+        let server = async {
+            read_line(&mut server_io).await;
+            server_io.write_all(b"A0001 NO caf\xe9\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client.execute_command("NOOP"), server);
+        assert!(matches!(result, Err(ClientError::CommandFailed(text)) if text.starts_with("caf")));
+    }
+
+    #[tokio::test]
+    async fn test_compressed_stream_is_raw_deflate() {
+        let (client_io, mut server_io) = duplex(8192);
+        let mut client = RawClient::new(client_io);
+        let server = async {
+            read_line(&mut server_io).await;
+            server_io.write_all(b"A0001 OK active\r\n").await.unwrap();
+            // A final, stored (uncompressed) RFC 1951 block written by hand.
+            let reply = b"A0002 OK done\r\n";
+            let mut first = [0u8; 2];
+            server_io.read_exact(&mut first).await.unwrap();
+            let len = u16::try_from(reply.len()).unwrap();
+            let mut block = vec![1];
+            block.extend_from_slice(&len.to_le_bytes());
+            block.extend_from_slice(&(!len).to_le_bytes());
+            block.extend_from_slice(reply);
+            server_io.write_all(&block).await.unwrap();
+            first
+        };
+        let (result, first) = tokio::join!(
+            async {
+                client.compress_deflate().await?;
+                client.execute_command("NOOP").await
+            },
+            server
+        );
+        assert_eq!(result.unwrap(), b"A0002 OK done\r\n");
+        assert!(
+            first[0] != 0x78 || u16::from_be_bytes(first) % 31 != 0,
+            "zlib header on the wire: {first:x?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_command_makes_connection_unusable() {
+        let (client_io, _server_io) = duplex(1024);
+        let mut client = RawClient::new(client_io);
+        assert!(!client.is_broken());
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(20), client.execute_command("NOOP")).await;
+        assert!(cancelled.is_err());
+
+        assert!(client.is_broken());
+        assert!(matches!(
+            client.execute_command("NOOP").await,
+            Err(ClientError::ConnectionClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_dropping_client_closes_the_stream() {
+        let (client_io, mut server_io) = duplex(1024);
+        drop(RawClient::new(client_io));
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), server_io.read(&mut byte))
+            .await
+            .unwrap();
+        assert_eq!(read.unwrap(), 0);
     }
 }

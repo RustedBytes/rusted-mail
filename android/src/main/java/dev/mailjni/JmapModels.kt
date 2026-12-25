@@ -102,7 +102,14 @@ data class JmapEmailQueryRequest(
     val before: Long? = null,
     val minSize: Int? = null,
     val maxSize: Int? = null,
-    val sort: List<JmapEmailSort> = emptyList()
+    val sort: List<JmapEmailSort> = emptyList(),
+    /** Reverses every [sort] property. */
+    val descending: Boolean = false,
+    /** Zero-based index of the first result; negative values count from the end. */
+    val position: Int? = null,
+    val limit: Int? = null,
+    /** Requests [JmapQueryResult.total], which can be slow on the server. */
+    val calculateTotal: Boolean = false
 )
 
 enum class JmapEmailSort {

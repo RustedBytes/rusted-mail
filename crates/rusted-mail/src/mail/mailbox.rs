@@ -14,12 +14,45 @@ pub(crate) fn parse_flag(flag: &str) -> Flag {
     }
 }
 
+/// Reject flags that are not a keyword or `\`-prefixed atom (RFC 3501 §9), as
+/// they are sent to the server verbatim.
+pub(crate) fn validate_flag(flag: &str) -> Result<(), MailJniError> {
+    let flag = flag.trim();
+    let atom = flag.strip_prefix('\\').unwrap_or(flag);
+    if atom.is_empty() || !atom.bytes().all(is_atom_byte) {
+        return Err(MailJniError::InvalidRequest(
+            "flag must be a non-empty IMAP atom".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_mailbox_list(raw: &[u8]) -> Vec<MailboxInfo> {
-    String::from_utf8_lossy(raw)
-        .lines()
-        .filter(|line| is_mailbox_list_line(line))
-        .map(parse_mailbox_line)
-        .collect()
+    let raw = String::from_utf8_lossy(raw);
+    let mut rest = raw.as_ref();
+    let mut mailboxes = Vec::new();
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = tail;
+        let line = line.trim_end_matches('\r');
+        if !is_mailbox_list_line(line) {
+            continue;
+        }
+        // The name may follow the line as a literal.
+        let literal = trailing_literal_len(line).and_then(|len| rest.split_at_checked(len));
+        if let Some((name, tail)) = literal {
+            rest = tail;
+            mailboxes.push(parse_mailbox_line(line, Some(name)));
+        } else {
+            mailboxes.push(parse_mailbox_line(line, None));
+        }
+    }
+    mailboxes
+}
+
+fn trailing_literal_len(line: &str) -> Option<usize> {
+    let (_, digits) = line.strip_suffix('}')?.rsplit_once(" {")?;
+    digits.parse().ok()
 }
 
 fn is_mailbox_list_line(line: &str) -> bool {
@@ -126,7 +159,8 @@ pub(crate) fn parse_mailbox_status(raw: &[u8], fallback_mailbox: &str) -> Mailbo
         raw: raw_string.clone(),
     };
 
-    let Some(start) = raw_string.find('(') else {
+    // The item list comes last; the mailbox name may contain parentheses too.
+    let Some(start) = raw_string.rfind('(') else {
         return stats;
     };
     let Some(end) = raw_string[start + 1..].find(')') else {
@@ -135,11 +169,11 @@ pub(crate) fn parse_mailbox_status(raw: &[u8], fallback_mailbox: &str) -> Mailbo
     let values: Vec<_> = raw_string[start + 1..start + 1 + end]
         .split_whitespace()
         .collect();
-    for pair in values.chunks_exact(2) {
-        let Ok(value) = pair[1].parse::<u64>() else {
+    for [name, value] in values.as_chunks::<2>().0 {
+        let Ok(value) = value.parse::<u64>() else {
             continue;
         };
-        match pair[0].to_ascii_uppercase().as_str() {
+        match name.to_ascii_uppercase().as_str() {
             "MESSAGES" => stats.messages = Some(value),
             "RECENT" => stats.recent = Some(value),
             "UIDNEXT" => stats.uid_next = Some(value),
@@ -195,7 +229,9 @@ fn parse_quota_resources(line: &str) -> Vec<QuotaResource> {
     values
         .split_whitespace()
         .collect::<Vec<_>>()
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter_map(|chunk| quota_resource_from_chunk(&root, chunk))
         .collect()
 }
@@ -213,12 +249,15 @@ fn parenthesized_value(line: &str) -> Option<&str> {
     Some(&line[start + 1..start + 1 + end])
 }
 
-fn quota_resource_from_chunk(root: &str, chunk: &[&str]) -> Option<QuotaResource> {
+fn quota_resource_from_chunk(
+    root: &str,
+    [name, usage, limit]: &[&str; 3],
+) -> Option<QuotaResource> {
     Some(QuotaResource {
         root: root.to_string(),
-        name: chunk.first()?.to_string(),
-        usage: chunk.get(1)?.parse().ok()?,
-        limit: chunk.get(2)?.parse().ok()?,
+        name: (*name).to_string(),
+        usage: usage.parse().ok()?,
+        limit: limit.parse().ok()?,
     })
 }
 
@@ -479,7 +518,10 @@ fn status_mailbox_name(line: &str) -> Option<String> {
     })?;
     let status_index = status_line.to_ascii_uppercase().find("STATUS")?;
     let after_status = status_line[status_index + "STATUS".len()..].trim_start();
-    if let Some(stripped) = after_status.strip_prefix('"') {
+    if after_status.starts_with('{') {
+        // A literal; the caller knows which mailbox it asked for.
+        None
+    } else if let Some(stripped) = after_status.strip_prefix('"') {
         let mut name = String::new();
         let mut escaped = false;
         for ch in stripped.chars() {
@@ -538,14 +580,19 @@ pub(crate) fn xoauth2_initial_response(
     Ok(base64::prelude::BASE64_STANDARD.encode(payload.as_bytes()))
 }
 
-fn parse_mailbox_line(line: &str) -> MailboxInfo {
-    let quoted = quoted_tokens(line);
+/// Parse `"(" [flags] ")" SP (quoted-char / NIL) SP mailbox`, where the
+/// mailbox name may be an atom, a quoted string or a literal.
+fn parse_mailbox_line(line: &str, literal_name: Option<&str>) -> MailboxInfo {
     let attributes = mailbox_attributes(line);
-    let delimiter = quoted.first().cloned();
-    let name = quoted
-        .last()
-        .filter(|s| !s.is_empty())
-        .cloned()
+    let after_attributes = line.split_once(')').map_or("", |(_, rest)| rest);
+    let (delimiter, rest) = take_astring(after_attributes);
+    let delimiter = delimiter.filter(|value| {
+        !(value.eq_ignore_ascii_case("NIL") && !after_attributes.trim_start().starts_with('"'))
+    });
+    let name = literal_name
+        .map(ToOwned::to_owned)
+        .or_else(|| take_astring(rest).0)
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| line.to_string());
     let special_use = attributes.iter().find_map(|attribute| {
         let normalized = attribute.trim_start_matches('\\').to_ascii_lowercase();
@@ -567,6 +614,26 @@ fn parse_mailbox_line(line: &str) -> MailboxInfo {
         attributes,
         special_use,
     }
+}
+
+/// Split the next atom or (unescaped) quoted string off `input`.
+fn take_astring(input: &str) -> (Option<String>, &str) {
+    let input = input.trim_start();
+    let Some(quoted) = input.strip_prefix('"') else {
+        let end = input.find(char::is_whitespace).unwrap_or(input.len());
+        let (atom, rest) = input.split_at(end);
+        return ((!atom.is_empty()).then(|| atom.to_string()), rest);
+    };
+    let mut value = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => return (Some(value), &quoted[index + 1..]),
+            '\\' => value.extend(chars.next().map(|(_, escaped)| escaped)),
+            _ => value.push(ch),
+        }
+    }
+    (None, "")
 }
 
 fn special_use_from_mailbox_name(name: &str) -> Option<SpecialUse> {

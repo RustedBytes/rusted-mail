@@ -354,7 +354,10 @@ pub struct JmapAccountConfig {
 }
 
 impl JmapAccountConfig {
-    /// Starts a JMAP account builder for a session-discovery URL.
+    /// Starts a JMAP account builder.
+    ///
+    /// `url` is a server base URL, to which `/.well-known/jmap` is appended, or
+    /// the URL of the session resource itself.
     pub fn builder(url: impl Into<String>) -> JmapAccountConfigBuilder {
         JmapAccountConfigBuilder {
             url: url.into(),
@@ -413,7 +416,8 @@ impl JmapAccountConfigBuilder {
         self
     }
 
-    /// Allows redirects to an additional trusted host.
+    /// Allows session discovery to redirect to another host, which then receives
+    /// the account credentials. Same-origin redirects are always followed.
     pub fn trusted_host(mut self, host: impl Into<String>) -> Self {
         self.trusted_hosts.push(host.into());
         self

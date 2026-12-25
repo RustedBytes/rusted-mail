@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -32,7 +33,32 @@ pub fn set_app_logger_callback(logger: Option<AppLoggerCallback>) {
     *slot = logger;
 }
 
+thread_local! {
+    static FORWARDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clears the per-thread forwarding flag even if the callback panics.
+struct ForwardingGuard;
+
+impl ForwardingGuard {
+    fn enter() -> Option<Self> {
+        // `then`, not `then_some`: a discarded guard would clear the flag.
+        (!FORWARDING.replace(true)).then(|| Self)
+    }
+}
+
+impl Drop for ForwardingGuard {
+    fn drop(&mut self) {
+        FORWARDING.set(false);
+    }
+}
+
 fn forward_to_app_logger(payload: &str) {
+    // Events emitted by the callback itself, such as its own failure report,
+    // must not be forwarded again or a failing logger recurses without bound.
+    let Some(_forwarding) = ForwardingGuard::enter() else {
+        return;
+    };
     let logger = {
         let Ok(slot) = APP_LOGGER.lock() else {
             return;
@@ -333,5 +359,36 @@ impl Visit for JsonFieldVisitor {
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.insert(field, Value::String(format!("{value:?}")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn events_emitted_by_the_callback_are_not_forwarded_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let _guard = crate::test_support::global_state_test_guard();
+        // Bounded so that a regression fails the assertion instead of
+        // overflowing the stack.
+        set_app_logger_callback(Some(Arc::new(|_| {
+            if CALLS.fetch_add(1, Ordering::SeqCst) < 10 {
+                forward_to_app_logger("callback failed");
+                forward_to_app_logger("second nested event");
+            }
+        })));
+
+        let subscriber = tracing_subscriber::registry().with(AppLoggerLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("first");
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            tracing::error!("second");
+        });
+        set_app_logger_callback(None);
+
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
 }

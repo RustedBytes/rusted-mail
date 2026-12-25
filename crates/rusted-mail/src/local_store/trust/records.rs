@@ -1,10 +1,13 @@
 //! Records support for persisted cryptographic trust.
 
+use base64::Engine as _;
+
 use super::{
     CryptoKeyMaterial, CryptoProtocol, CryptoRevocationMode, CryptoTrustDecision,
     CryptoTrustDiscoveryMode, CryptoTrustPolicy, CryptoTrustRecord, CryptoTrustScope,
     CryptoTrustSource, HashSet, MailJniError, RuntimeConfig, Sha1, Sha1Digest, StoreSnapshot,
 };
+use crate::models::CryptoKeyFormat;
 
 pub(super) fn upsert_crypto_trust_record_in_snapshot(
     snapshot: &mut StoreSnapshot,
@@ -18,6 +21,26 @@ pub(super) fn upsert_crypto_trust_record_in_snapshot(
         *existing = record;
     } else {
         snapshot.crypto_trust_records.push(record);
+    }
+}
+
+/// Stores a discovery candidate without touching a decision that was already
+/// made. Candidate ids are derived from message content, so anyone can cause
+/// the same id to be discovered again.
+pub(super) fn merge_discovered_trust_record(
+    snapshot: &mut StoreSnapshot,
+    record: CryptoTrustRecord,
+) {
+    let decided = snapshot.crypto_trust_records.iter_mut().find(|existing| {
+        existing.account_id == record.account_id
+            && existing.id == record.id
+            && existing.decision != CryptoTrustDecision::Pending
+    });
+    if let Some(existing) = decided {
+        // Refreshes the discovery cache age.
+        existing.updated_at_ms = record.updated_at_ms;
+    } else {
+        upsert_crypto_trust_record_in_snapshot(snapshot, record);
     }
 }
 
@@ -64,12 +87,72 @@ pub(super) fn validate_public_crypto_material(
         || upper.contains("PGP PRIVATE")
         || upper.contains("PGP SECRET")
         || upper.contains("BEGIN ENCRYPTED PRIVATE KEY")
+        || is_binary_private_key(material)
     {
         return Err(MailJniError::InvalidRequest(
             "crypto trust material must be public verification material".to_string(),
         ));
     }
     Ok(())
+}
+
+/// Recognizes base64-encoded binary private keys by structure, so that they
+/// are refused even when the matching crypto feature is not compiled in.
+fn is_binary_private_key(material: &CryptoKeyMaterial) -> bool {
+    if material.format != CryptoKeyFormat::DerBase64 {
+        return false;
+    }
+    let encoded: String = material.value.split_whitespace().collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .is_ok_and(|bytes| is_der_private_key(&bytes) || is_openpgp_secret_key(&bytes))
+}
+
+fn is_der_private_key(bytes: &[u8]) -> bool {
+    const INTEGER: u8 = 0x02;
+    const OBJECT_IDENTIFIER: u8 = 0x06;
+
+    // PKCS#1, PKCS#8, SEC1, and PKCS#12 start with a version number. Encrypted
+    // PKCS#8 starts with an algorithm identifier. Certificates do neither.
+    let Some(content) = der_sequence_content(bytes) else {
+        return false;
+    };
+    content.first() == Some(&INTEGER)
+        || der_sequence_content(content)
+            .is_some_and(|inner| inner.first() == Some(&OBJECT_IDENTIFIER))
+}
+
+fn der_sequence_content(bytes: &[u8]) -> Option<&[u8]> {
+    const SEQUENCE: u8 = 0x30;
+    const LONG_FORM: u8 = 0x80;
+
+    let (&tag, rest) = bytes.split_first()?;
+    let (&length, rest) = rest.split_first()?;
+    if tag != SEQUENCE {
+        return None;
+    }
+    if length & LONG_FORM == 0 {
+        Some(rest)
+    } else {
+        rest.get(usize::from(length & !LONG_FORM)..)
+    }
+}
+
+/// A transferable secret key starts with a Secret-Key packet
+/// (RFC 9580 sections 4.2 and 10.2).
+fn is_openpgp_secret_key(bytes: &[u8]) -> bool {
+    const SECRET_KEY: u8 = 5;
+    const SECRET_SUBKEY: u8 = 7;
+
+    let Some(&header) = bytes.first() else {
+        return false;
+    };
+    let packet_type = match header >> 6 {
+        0b11 => header & 0x3f,
+        0b10 => (header >> 2) & 0x0f,
+        _ => return false,
+    };
+    matches!(packet_type, SECRET_KEY | SECRET_SUBKEY)
 }
 
 pub(super) fn normalize_crypto_trust_record(record: &mut CryptoTrustRecord) {
@@ -427,4 +510,63 @@ pub(super) fn zbase32(bytes: &[u8]) -> String {
         output.push(ALPHABET[index] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material(bytes: &[u8]) -> CryptoKeyMaterial {
+        CryptoKeyMaterial {
+            format: CryptoKeyFormat::DerBase64,
+            value: base64::engine::general_purpose::STANDARD.encode(bytes),
+            passphrase: None,
+        }
+    }
+
+    #[test]
+    fn der_base64_private_keys_are_rejected() {
+        let key = rcgen::KeyPair::generate().expect("generate key");
+        let certificate = rcgen::CertificateParams::new(vec!["ca.example".to_string()])
+            .expect("params")
+            .self_signed(&key)
+            .expect("certificate");
+        // EncryptedPrivateKeyInfo prefix with a PBES2 algorithm identifier.
+        let encrypted_pkcs8 = [
+            0x30, 0x81, 0x90, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
+            0x05, 0x0d,
+        ];
+
+        validate_public_crypto_material(&material(certificate.der())).expect("public certificate");
+        for private in [
+            key.serialized_der(),
+            &encrypted_pkcs8,
+            &[0xc5, 0x10],
+            &[0x95, 0x01, 0x00],
+        ] {
+            assert!(
+                validate_public_crypto_material(&material(private)).is_err(),
+                "{private:02x?}"
+            );
+        }
+        // Public-Key packets in both header formats.
+        for public in [[0xc6_u8, 0x33], [0x99, 0x01]] {
+            validate_public_crypto_material(&material(&public)).expect("public OpenPGP key");
+        }
+    }
+
+    #[cfg(feature = "crypto-openpgp")]
+    #[test]
+    fn binary_openpgp_secret_keys_are_rejected() {
+        use sequoia_openpgp::cert::CertBuilder;
+        use sequoia_openpgp::serialize::SerializeInto as _;
+
+        let (cert, _) = CertBuilder::general_purpose(Some("alice@example.com"))
+            .generate()
+            .expect("generate cert");
+        let public = cert.to_vec().expect("serialize public");
+        let secret = cert.as_tsk().to_vec().expect("serialize secret");
+        validate_public_crypto_material(&material(&public)).expect("public cert");
+        assert!(validate_public_crypto_material(&material(&secret)).is_err());
+    }
 }

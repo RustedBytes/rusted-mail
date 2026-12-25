@@ -1,4 +1,6 @@
-// S/MIME: encryption.\n\n#[test]
+// S/MIME: encryption.
+
+#[test]
 fn encrypts_smime_message() {
     let (mut crypto, _, _) = smime_crypto(OutboundCryptoMode::Encrypt);
     crypto.signer = None;
@@ -32,6 +34,8 @@ fn decrypts_smime_message_with_supplied_private_key() {
     assert_eq!(decrypted.status.protocol, Some(CryptoProtocol::Smime));
     assert!(decrypted.status.encrypted);
     assert!(!decrypted.status.signed);
+    // Authenticated encryption needs no warning.
+    assert!(decrypted.status.errors.is_empty());
     assert!(String::from_utf8(decrypted.raw).unwrap().contains("hello"));
 }
 
