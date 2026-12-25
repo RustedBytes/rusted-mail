@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "*"
+  # Trial run: builds every asset but does not publish a release.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -195,6 +197,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs:
       - android
