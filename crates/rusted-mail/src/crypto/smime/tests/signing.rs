@@ -67,7 +67,7 @@ fn encrypted_smime_private_key_without_passphrase_is_invalid_request() {
 }
 
 struct RcgenRsaSigningKey {
-    private_key: rsa::RsaPrivateKey,
+    private_key: rsa::PrivateKey,
     public_key_der: Vec<u8>,
 }
 
@@ -77,8 +77,8 @@ impl RcgenRsaSigningKey {
 
         let mut rng = TestRng;
         let private_key =
-            rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA private key");
-        let public_key = rsa::RsaPublicKey::from(&private_key);
+            rsa::PrivateKey::new(&mut rng, 2048).expect("generate RSA private key");
+        let public_key = rsa::PublicKey::from(&private_key);
         let public_key_der = public_key
             .to_pkcs1_der()
             .expect("encode public key")

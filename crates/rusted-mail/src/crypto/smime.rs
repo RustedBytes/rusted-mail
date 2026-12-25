@@ -206,7 +206,13 @@ fn verified_smime_status(signature_der: &[u8], result: &VerificationResult) -> M
 }
 
 fn failed_signer_status(signature_der: &[u8], signers: &[SignerResult]) -> MessageCryptoStatus {
-    let mut status = base_smime_verification_status(failed_signer_signature_status(signers));
+    // smime-tree reports an unsuitable certificate like a missing trust anchor.
+    let signature_status = if check_signer_certificate_usage(signature_der, &[]).is_err() {
+        CryptoSignatureStatus::Invalid
+    } else {
+        failed_signer_signature_status(signers)
+    };
+    let mut status = base_smime_verification_status(signature_status);
     status.signer_ids = smime_signer_ids(signature_der, signer_subjects(signers));
     status.errors = signers
         .iter()

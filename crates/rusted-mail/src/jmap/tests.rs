@@ -356,7 +356,7 @@ mod mock_server {
         ) -> Self {
             let certified = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
             let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::internal_imap::tls::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

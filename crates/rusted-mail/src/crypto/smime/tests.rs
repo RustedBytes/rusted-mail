@@ -174,7 +174,7 @@ fn encrypted_rsa_material(passphrase: &str) -> (CryptoKeyMaterial, CryptoKeyMate
 
     let (cert, private_key) = generated_material("encrypted.example");
     let key_der = material_bytes(&private_key).expect("private key bytes");
-    let key = rsa::RsaPrivateKey::from_pkcs8_der(&key_der).expect("parse generated key");
+    let key = rsa::PrivateKey::from_pkcs8_der(&key_der).expect("parse generated key");
     let encrypted = key
         .to_pkcs8_encrypted_der(passphrase.as_bytes())
         .expect("encrypt generated key");

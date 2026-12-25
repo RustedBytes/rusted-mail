@@ -504,7 +504,7 @@ where
         .subject_public_key_info()
         .to_der()
         .map_err(|error| format!("S/MIME certificate SPKI DER encode failed: {error}"))?;
-    let public_key = rsa::RsaPublicKey::from_public_key_der(&spki_der)
+    let public_key = rsa::PublicKey::from_public_key_der(&spki_der)
         .map_err(|error| format!("S/MIME RSA public key parse failed: {error}"))?;
     let verifying_key = rsa::pkcs1v15::VerifyingKey::<D>::new(public_key);
     let signature = rsa::pkcs1v15::Signature::try_from(signature_bytes)

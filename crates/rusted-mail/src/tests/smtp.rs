@@ -207,7 +207,7 @@ async fn scripted_smtp_server(
     } = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let der = cert.der().to_vec();
     let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::internal_imap::tls::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

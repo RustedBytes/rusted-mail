@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) enum SmimePrivateKey {
-    Rsa(rsa::RsaPrivateKey),
+    Rsa(Box<rsa::PrivateKey>),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
 }
@@ -31,7 +31,7 @@ impl SigningKey for SmimeSigningKey {
     fn sign(&self, data: &[u8], algorithm: &DigestAlgorithm) -> Result<Vec<u8>, SmimeError> {
         match (&self.private_key, algorithm) {
             (SmimePrivateKey::Rsa(key), DigestAlgorithm::Sha256) => {
-                let signing_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone());
+                let signing_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(key.as_ref().clone());
                 Ok(signing_key.sign(data).to_vec())
             }
             (SmimePrivateKey::P256(secret_key), DigestAlgorithm::Sha256) => {
@@ -356,10 +356,10 @@ pub(super) fn parse_private_key(
     key_der: &[u8],
     passphrase: Option<&str>,
 ) -> Result<SmimePrivateKey, MailJniError> {
-    if let Ok(key) = rsa::RsaPrivateKey::from_pkcs8_der(key_der)
-        .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_der(key_der))
+    if let Ok(key) = rsa::PrivateKey::from_pkcs8_der(key_der)
+        .or_else(|_| rsa::PrivateKey::from_pkcs1_der(key_der))
     {
-        return Ok(SmimePrivateKey::Rsa(key));
+        return Ok(SmimePrivateKey::Rsa(Box::new(key)));
     }
     if let Ok(secret_key) = p256::SecretKey::from_pkcs8_der(key_der) {
         return Ok(SmimePrivateKey::P256(secret_key));
@@ -368,10 +368,8 @@ pub(super) fn parse_private_key(
         return Ok(SmimePrivateKey::P384(secret_key));
     }
     if let Some(passphrase) = passphrase {
-        if let Ok(key) =
-            rsa::RsaPrivateKey::from_pkcs8_encrypted_der(key_der, passphrase.as_bytes())
-        {
-            return Ok(SmimePrivateKey::Rsa(key));
+        if let Ok(key) = rsa::PrivateKey::from_pkcs8_encrypted_der(key_der, passphrase.as_bytes()) {
+            return Ok(SmimePrivateKey::Rsa(Box::new(key)));
         }
         if let Ok(secret_key) =
             p256::SecretKey::from_pkcs8_encrypted_der(key_der, passphrase.as_bytes())
@@ -404,7 +402,7 @@ pub(super) fn validate_private_key_matches_certificate(
                 && spki
                     .to_der()
                     .ok()
-                    .and_then(|der| rsa::RsaPublicKey::from_public_key_der(&der).ok())
+                    .and_then(|der| rsa::PublicKey::from_public_key_der(&der).ok())
                     .is_some_and(|public_key| public_key == key.to_public_key())
         }
         SmimePrivateKey::P256(secret_key) => {

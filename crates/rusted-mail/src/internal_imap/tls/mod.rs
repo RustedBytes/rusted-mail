@@ -122,14 +122,19 @@ where
                 ClientError::CommandFailed(format!("invalid TLS root certificate: {error}"))
             })?;
     }
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| ClientError::CommandFailed(format!("TLS config failed: {e}")))?
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClientError::CommandFailed(format!("TLS config failed: {e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// The `ring` provider, deprecated by rustls for lacking post-quantum key
+/// exchange. Changing the IMAP TLS backend should be a deliberate step.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
 }
 
 /// Perform a TLS handshake on `stream` and wrap the resulting TLS stream

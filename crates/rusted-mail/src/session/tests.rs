@@ -711,7 +711,7 @@ async fn serve_imap_connection(
 async fn disconnected_session_reconnects_on_next_operation() {
     let _guard = crate::test_support::global_state_test_guard();
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::internal_imap::tls::ring_provider());
     let tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

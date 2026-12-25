@@ -69,7 +69,10 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
 
       - name: RustSec audit
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        # RUSTSEC-2026-0387: crypto-bigint 0.5 is only reachable through
+        # sequoia-openpgp (crypto-openpgp feature), which has no release using a
+        # patched version. Remove once sequoia-openpgp drops crypto-bigint 0.5.
+        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387
 
   checks:
     name: Rust and Android checks
