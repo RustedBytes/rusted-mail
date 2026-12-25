@@ -12,9 +12,6 @@ The engine is independent of JNI. Rust applications can use `rusted-mail`
 directly, while Android applications use the coroutine-based Kotlin API backed
 by the same engine.
 
-> **Project status:** Rusted Mail is pre-1.0. It is suitable for integration and
-> evaluation, but public APIs may evolve before a stable release.
-
 ## Why Rusted Mail?
 
 - **One mail engine:** IMAP receive and management, SMTP sending, POP3
