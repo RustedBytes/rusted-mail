@@ -176,6 +176,8 @@ jobs:
         with:
           command: build
           maturin-version: v1.13.3
+          # The Rust preinstalled on macOS and Windows runners may be too old.
+          rust-toolchain: stable
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
           container: ${{ matrix.platform.container }}
