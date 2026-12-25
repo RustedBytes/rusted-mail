@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import json
 import unittest
+from importlib.metadata import version
 
 import rusted_mail
 from rusted_mail import (
@@ -67,7 +68,7 @@ class ModelTests(unittest.TestCase):
         self.assertNotIn("hello", repr(attachment))
 
     def test_public_exports_are_declared(self) -> None:
-        self.assertEqual(rusted_mail.__version__, "0.1.0")
+        self.assertEqual(rusted_mail.__version__, version("rusted-mail"))
         self.assertIn("MailEngine", rusted_mail.__all__)
         self.assertIn("Pop3Session", rusted_mail.__all__)
 

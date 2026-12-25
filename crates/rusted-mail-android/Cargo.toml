@@ -24,4 +24,4 @@ name = "mail_jni"
 crate-type = ["cdylib"]
 
 [dependencies]
-rusted-mail-jni = { version = "0.1.0", path = "../rusted-mail-jni" }
+rusted-mail-jni = { version = "1.0.0", path = "../rusted-mail-jni" }

@@ -52,7 +52,7 @@ Add the engine and an async runtime:
 
 ```toml
 [dependencies]
-rusted-mail = "0.1"
+rusted-mail = "1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
