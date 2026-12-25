@@ -15,3 +15,16 @@ rust-version = "1.101"
 authors = ["Yehor Smoliakov"]
 repository = "https://github.com/RustedBytes/rusted-mail"
 license = "MIT"
+
+# Line tables keep file and line numbers in backtraces but make builds smaller
+# and faster. Use `cargo build --profile debug` for full debugger support.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.debug]
+inherits = "dev"
+debug = "full"
+
+# Keep local paths, such as the home directory, out of published libraries.
+[profile.release]
+trim-paths = "object"
