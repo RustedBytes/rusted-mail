@@ -1,53 +1,89 @@
 name: CI
 
+# The `changes` job selects the jobs a change needs (scripts/ci-changes.sh).
+# Everything runs weekly, to catch new advisories and toolchain releases, and
+# when started by hand.
 on:
   push:
     branches:
       - main
       - master
-    paths:
-      - "crates/**"
-      - "audit.toml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "android/src/**/*.kt"
-      - "android/src/main/AndroidManifest.xml"
-      - "android/build.gradle.kts"
-      - "android/turso-store/**"
-      - "android/turso-cloud/**"
-      - "build.gradle.kts"
-      - "settings.gradle.kts"
-      - "gradle.properties"
-      - "gradle/**"
-      - "gradlew"
-      - "gradlew.bat"
-      - "scripts/**"
-      - "tests/e2e/**"
-      - ".github/workflows/ci.yml"
+    paths-ignore: &ignored
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
-    paths:
-      - "crates/**"
-      - "audit.toml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "android/src/**/*.kt"
-      - "android/src/main/AndroidManifest.xml"
-      - "android/build.gradle.kts"
-      - "android/turso-store/**"
-      - "android/turso-cloud/**"
-      - "build.gradle.kts"
-      - "settings.gradle.kts"
-      - "gradle.properties"
-      - "gradle/**"
-      - "gradlew"
-      - "gradlew.bat"
-      - "scripts/**"
-      - "tests/e2e/**"
-      - ".github/workflows/ci.yml"
+    paths-ignore: *ignored
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit replaces the run of an older one. Its changes are not lost:
+# `changes` compares with the last successful run, not with the previous push.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Select jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+      core: ${{ steps.select.outputs.core }}
+      e2e: ${{ steps.select.outputs.e2e }}
+      python: ${{ steps.select.outputs.python }}
+      android: ${{ steps.select.outputs.android }}
+      deps: ${{ steps.select.outputs.deps }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select jobs from changed files
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="$PR_BASE" ;;
+            push)
+              base="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+                --branch "$GITHUB_REF_NAME" --event push --status success \
+                --limit 1 --json headSha --jq '.[0].headSha // empty' || true)"
+              ;;
+          esac
+
+          # Without a usable base, for example after a force push, run it all.
+          if [[ -n "$base" ]] && files="$(git diff --name-only --no-renames "$base...HEAD")" &&
+            { [[ "$GITHUB_EVENT_NAME" == pull_request ]] || git merge-base --is-ancestor "$base" HEAD; }; then
+            echo "Changes since $base:"
+            echo "$files"
+            selected="$(printf '%s' "${files:+$files$'\n'}" | scripts/ci-changes.sh)"
+          else
+            echo "Selecting all jobs"
+            selected="$(scripts/ci-changes.sh --all)"
+          fi
+          echo "$selected" | tee -a "$GITHUB_OUTPUT"
+
   supply-chain:
     name: Supply-chain checks
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -74,8 +110,79 @@ jobs:
         # patched version. Remove once sequoia-openpgp drops crypto-bigint 0.5.
         run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387
 
-  checks:
-    name: Rust and Android checks
+  rust:
+    name: Rust workspace tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Rust format
+        run: cargo fmt --check
+
+      - name: Rust check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Rust workspace tests
+        run: cargo test --locked --workspace
+
+
+  python:
+    name: Python package
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: python
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Python extension tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'maturin>=1.9,<2' --group crates/rusted-mail-python/pyproject.toml:dev
+          ruff format --check crates/rusted-mail-python/python crates/rusted-mail-python/tests
+          ruff check crates/rusted-mail-python/python crates/rusted-mail-python/tests
+          pyright --project crates/rusted-mail-python/pyproject.toml
+          maturin build --locked --manifest-path crates/rusted-mail-python/Cargo.toml --out /tmp/rusted-mail-wheels
+          python -m pip install /tmp/rusted-mail-wheels/*.whl
+          python -m unittest discover -s crates/rusted-mail-python/tests
+
+
+  android:
+    name: Android libraries
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -105,44 +212,17 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-
-      - name: Rust format
-        run: cargo fmt --check
-
-      - name: Rust check
-        run: cargo check --locked --workspace --all-targets
-
-      - name: Rust workspace tests
-        run: cargo test --locked --workspace
-
-      - name: Python extension tests
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install 'maturin>=1.9,<2' --group crates/rusted-mail-python/pyproject.toml:dev
-          ruff format --check crates/rusted-mail-python/python crates/rusted-mail-python/tests
-          ruff check crates/rusted-mail-python/python crates/rusted-mail-python/tests
-          pyright --project crates/rusted-mail-python/pyproject.toml
-          maturin build --locked --manifest-path crates/rusted-mail-python/Cargo.toml --out /tmp/rusted-mail-wheels
-          python -m pip install /tmp/rusted-mail-wheels/*.whl
-          python -m unittest discover -s crates/rusted-mail-python/tests
-
       - name: Android unit tests
         run: ./gradlew :android:testDebugUnitTest :android-turso-store:testDebugUnitTest :android-turso-cloud:testDebugUnitTest checkNoRawNativeClientAccess --no-daemon
 
       - name: Android source compile
         run: ./gradlew :android:compileReleaseSources :android-turso-store:compileReleaseSources :android-turso-cloud:compileReleaseSources --no-daemon
 
+
   windows-check:
     name: Windows workspace check
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -152,6 +232,12 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -163,6 +249,8 @@ jobs:
 
   rust-feature-tests:
     name: Rust feature (${{ matrix.feature }})
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -186,12 +274,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: feature-${{ matrix.feature }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test feature independently
         run: cargo test --locked -p rusted-mail --features "${{ matrix.feature }}"
 
   rust-all-features:
     name: Rust all-features compatibility
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -206,6 +297,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: all-features
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check all workspace features and targets
         run: cargo check --locked --workspace --all-targets --all-features
@@ -215,6 +307,8 @@ jobs:
 
   stalwart-e2e:
     name: Stalwart SMTP, IMAP, POP3, and JMAP E2E
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -227,6 +321,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Stalwart E2E tests
         run: ./scripts/test-stalwart-e2e.sh
